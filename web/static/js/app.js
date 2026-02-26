@@ -2,9 +2,19 @@
 (function () {
     'use strict';
 
+    // 文档就绪函数
+    function documentReady(callback) {
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', callback);
+        } else {
+            callback();
+        }
+    }
+
     var SokitApp = {
         ws: null,
         currentTab: 'transfer',
+        statsRefreshTimer: null,
 
         // 初始化应用
         init: function () {
@@ -12,14 +22,6 @@
             this.setupTabs();
             this.setupEventListeners();
             this.log('应用程序已启动', 'info');
-            
-            // 延迟获取本机IP地址、转发列表和配置信息，等待WebSocket连接建立
-            var self = this;
-            setTimeout(function() {
-                self.getLocalIPs();
-                self.sendMessage('transfer_list', {});
-                self.sendMessage('get_config', {});
-            }, 1000);
         },
 
         // 设置WebSocket连接
@@ -33,11 +35,18 @@
             this.ws.onopen = function () {
                 self.updateConnectionStatus(true);
                 self.log('WebSocket连接已建立', 'success');
+                self.getLocalIPs();
+                self.sendMessage('transfer_list', {});
+                self.sendMessage('get_config', {});
             };
 
             this.ws.onmessage = function (event) {
-                var message = JSON.parse(event.data);
-                self.handleMessage(message);
+                try {
+                    var message = JSON.parse(event.data);
+                    self.handleMessage(message);
+                } catch (e) {
+                    self.log('消息解析失败: ' + (e.message || '未知'), 'error');
+                }
             };
 
             this.ws.onclose = function () {
@@ -55,8 +64,11 @@
             };
         },
 
-        // 处理WebSocket消息
+        // 处理WebSocket消息（对 message.data 做空值防护）
         handleMessage: function (message) {
+            var data = message && message.data;
+            if (!message || !message.type) return;
+
             switch (message.type) {
                 case 'client_connected':
                     this.setStatus('client-status', '已连接');
@@ -71,7 +83,7 @@
                     break;
 
                 case 'client_data_received':
-                    this.appendData('client-receive-data', '[' + message.data.time + '] ' + message.data.data);
+                    if (data) this.appendData('client-receive-data', '[' + (data.time || '') + '] ' + (data.data !== undefined ? data.data : ''));
                     break;
 
                 case 'server_started':
@@ -88,41 +100,47 @@
                     break;
 
                 case 'server_client_connected':
-                    this.addConnection(message.data.address);
-                    this.log('新客户端连接: ' + message.data.address, 'success');
+                    if (data && data.address) {
+                        this.addConnection(data.address);
+                        this.log('新客户端连接: ' + data.address, 'success');
+                    }
                     break;
 
                 case 'server_client_disconnected':
-                    this.removeConnection(message.data.address);
-                    this.log('客户端断开: ' + message.data.address, 'info');
+                    if (data && data.address) {
+                        this.removeConnection(data.address);
+                        this.log('客户端断开: ' + data.address, 'info');
+                    }
                     break;
 
                 case 'server_data_received':
-                    this.appendData('server-receive-data', '[' + message.data.time + '] ' + message.data.address + ': ' + message.data.data);
+                    if (data) this.appendData('server-receive-data', '[' + (data.time || '') + '] ' + (data.address || '') + ': ' + (data.data !== undefined ? data.data : ''));
                     break;
 
                 case 'transfer_started':
                     this.setStatus('transfer-status', '传输中');
                     this.toggleButtons('transfer-start', 'transfer-stop');
-                    this.log('数据传输已开始', 'success');
+                    this.log('转发启动成功: ' + (data && data.name ? data.name : '数据传输已开始'), 'success');
+                    this.refreshTransferList();
                     break;
 
                 case 'transfer_stopped':
                     this.setStatus('transfer-status', '已停止');
                     this.toggleButtons('transfer-stop', 'transfer-start');
-                    this.log('数据传输已停止', 'info');
+                    this.log('转发停止成功: ' + (data && data.name ? data.name : '数据传输已停止'), 'info');
+                    this.refreshTransferList();
                     break;
 
                 case 'local_ips':
-                    this.updateLocalIPs(message.data.ips);
+                    if (data && Array.isArray(data.ips)) this.updateLocalIPs(data.ips);
                     break;
 
                 case 'convert_result':
-                    this.updateConvertResult(message.data.result, message.data.type);
+                    if (data) this.updateConvertResult(data.result, data.type);
                     break;
 
                 case 'statistics':
-                    this.updateStatistics(message.data);
+                    if (data) this.updateStatistics(data);
                     break;
 
                 case 'statistics_reset':
@@ -131,41 +149,42 @@
                     break;
 
                 case 'transfer_created':
-                    this.log('转发创建成功: ' + message.data.name, 'success');
+                    this.log('转发创建成功: ' + (data && data.name ? data.name : ''), 'success');
                     this.clearTransferForm();
                     this.refreshTransferList();
+                    // 恢复创建按钮状态
+                    var createButton = document.getElementById('create-transfer');
+                    if (createButton) {
+                        createButton.textContent = '创建转发';
+                        createButton.disabled = false;
+                    }
                     break;
 
                 case 'transfer_create_failed':
-                    this.log('转发创建失败: ' + message.data.error, 'error');
+                    this.log('转发创建失败: ' + (data && data.error ? data.error : '未知错误'), 'error');
+                    // 恢复创建按钮状态
+                    var createButton = document.getElementById('create-transfer');
+                    if (createButton) {
+                        createButton.textContent = '创建转发';
+                        createButton.disabled = false;
+                    }
                     break;
 
                 case 'transfer_list':
-                    console.log('收到转发列表:', message.data.transfers);
-                    this.updateTransferList(message.data.transfers);
-                    break;
-
-                case 'transfer_started':
-                    this.log('转发启动成功: ' + message.data.name, 'success');
-                    this.refreshTransferList();
-                    break;
-
-                case 'transfer_stopped':
-                    this.log('转发停止成功: ' + message.data.name, 'info');
-                    this.refreshTransferList();
+                    if (data && data.transfers) this.updateTransferList(data.transfers);
                     break;
 
                 case 'transfer_error':
-                    this.log('转发错误: ' + message.data.error, 'error');
+                    this.log('转发错误: ' + (data && data.error ? data.error : '未知'), 'error');
                     this.refreshTransferList();
                     break;
 
                 case 'config':
-                    this.updateUI(message.data);
+                    if (data) this.updateUI(data);
                     break;
 
                 case 'error':
-                    this.log('错误: ' + message.data.message, 'error');
+                    this.log('错误: ' + (data && data.message ? data.message : '未知'), 'error');
                     break;
             }
         },
@@ -193,10 +212,13 @@
 
         // 切换标签页
         switchTab: function (tabName) {
-            // 移除所有活动状态
+            if (!tabName) return;
+            var tabBtn = document.querySelector('.tab-btn[data-tab="' + tabName + '"]');
+            var panel = document.getElementById(tabName);
+            if (!tabBtn || !panel) return;
+
             var tabBtns = document.querySelectorAll('.tab-btn');
             var tabPanels = document.querySelectorAll('.tab-panel');
-
             for (var i = 0; i < tabBtns.length; i++) {
                 tabBtns[i].classList.remove('active');
             }
@@ -204,16 +226,29 @@
                 tabPanels[i].classList.remove('active');
             }
 
-            // 添加活动状态
-            document.querySelector('.tab-btn[data-tab="' + tabName + '"]').classList.add('active');
-            document.getElementById(tabName).classList.add('active');
-
+            tabBtn.classList.add('active');
+            panel.classList.add('active');
+            if (this.statsRefreshTimer) {
+                clearInterval(this.statsRefreshTimer);
+                this.statsRefreshTimer = null;
+            }
+            if (tabName === 'tools') {
+                this.refreshStatistics();
+                this.statsRefreshTimer = setInterval(function () {
+                    self.refreshStatistics();
+                }, 2000);
+            }
             this.currentTab = tabName;
         },
 
         // 设置事件监听器
         setupEventListeners: function () {
             var self = this;
+
+            // 主题切换
+            this.bindClick('theme-toggle', function () {
+                self.toggleTheme();
+            });
 
             // 客户端
             this.bindClick('client-connect', function () {
@@ -279,6 +314,12 @@
                     return;
                 }
 
+                // 添加加载状态
+                var createButton = document.getElementById('create-transfer');
+                var originalText = createButton.textContent;
+                createButton.textContent = '创建中...';
+                createButton.disabled = true;
+
                 // UDP转发现在已经支持
 
                 self.sendMessage('transfer_create', {
@@ -289,6 +330,12 @@
                     target_port: parseInt(targetPort),
                     protocol: protocol
                 });
+
+                // 3秒后恢复按钮状态（防止后端处理超时）
+                setTimeout(function() {
+                    createButton.textContent = originalText;
+                    createButton.disabled = false;
+                }, 3000);
             });
 
             this.bindClick('refresh-transfers', function () {
@@ -430,8 +477,11 @@
 
         setValue: function (id, value) {
             var element = document.getElementById(id);
-            if (element) {
-                element.value = value;
+            if (!element) return;
+            if (element.tagName === 'INPUT' || element.tagName === 'TEXTAREA' || element.tagName === 'SELECT') {
+                element.value = value !== undefined && value !== null ? value : '';
+            } else {
+                element.textContent = value !== undefined && value !== null ? value : '';
             }
         },
 
@@ -452,10 +502,16 @@
 
         appendData: function (id, data) {
             var element = document.getElementById(id);
-            if (element) {
-                element.value += data + '\n';
-                element.scrollTop = element.scrollHeight;
+            if (!element) return;
+            var maxLines = 2000;
+            var current = element.value;
+            var newVal = current ? current + data + '\n' : data + '\n';
+            var lines = newVal.split('\n');
+            if (lines.length > maxLines) {
+                newVal = lines.slice(-maxLines).join('\n');
             }
+            element.value = newVal;
+            element.scrollTop = element.scrollHeight;
         },
 
         clearData: function (id) {
@@ -524,16 +580,21 @@
             }
         },
 
-        // 日志记录
+        // 日志记录（最多保留 500 条，防止长时间运行内存暴涨）
         log: function (message, type) {
             var logContainer = document.getElementById('log-container');
+            if (!logContainer) return;
             var logEntry = document.createElement('div');
             logEntry.className = 'log-entry ' + (type || 'info');
 
             var timestamp = new Date().toLocaleTimeString();
-            logEntry.innerHTML = '<span class="log-timestamp">' + timestamp + '</span>' + message;
+            logEntry.innerHTML = '<span class="log-timestamp">' + timestamp + '</span>' + this.escapeHtml(String(message));
 
             logContainer.appendChild(logEntry);
+            var maxEntries = 500;
+            while (logContainer.children.length > maxEntries) {
+                logContainer.removeChild(logContainer.firstChild);
+            }
             logContainer.scrollTop = logContainer.scrollHeight;
         },
 
@@ -573,17 +634,17 @@
 
         // 更新统计信息
         updateStatistics: function (data) {
-            var current = data.current;
-            var total = data.total;
+            if (!data) return;
+            var current = data.current || {};
+            var total = data.total || {};
 
-            // 更新当前统计
-            this.updateStatElement('stat-bytes-sent', this.formatBytes(current.bytes_sent));
-            this.updateStatElement('stat-bytes-received', this.formatBytes(current.bytes_received));
-            this.updateStatElement('stat-send-rate', this.formatRate(current.send_rate));
-            this.updateStatElement('stat-receive-rate', this.formatRate(current.receive_rate));
-            this.updateStatElement('stat-active-connections', current.active_conns);
-            this.updateStatElement('stat-total-connections', total.total_connections);
-            this.updateStatElement('stat-uptime', this.formatDuration(total.uptime));
+            this.updateStatElement('stat-bytes-sent', this.formatBytes(current.bytes_sent || 0));
+            this.updateStatElement('stat-bytes-received', this.formatBytes(current.bytes_received || 0));
+            this.updateStatElement('stat-send-rate', this.formatRate(current.send_rate || 0));
+            this.updateStatElement('stat-receive-rate', this.formatRate(current.receive_rate || 0));
+            this.updateStatElement('stat-active-connections', current.active_conns !== undefined ? current.active_conns : 0);
+            this.updateStatElement('stat-total-connections', total.total_connections !== undefined ? total.total_connections : 0);
+            this.updateStatElement('stat-uptime', this.formatDuration(total.uptime !== undefined ? total.uptime : 0));
         },
 
         // 更新统计元素
@@ -677,6 +738,11 @@
                 html += '<div class="transfer-name">' + this.escapeHtml(transfer.name) + '</div>';
                 html += '<div class="transfer-status ' + transfer.status + '">' + this.getStatusText(transfer.status) + '</div>';
                 html += '</div>';
+                if (transfer.status === 'error' && transfer.error) {
+                    html += '<div class="transfer-error">';
+                    html += '<span class="error-message">' + this.escapeHtml(transfer.error) + '</span>';
+                    html += '</div>';
+                }
                 html += '<div class="transfer-info">';
                 html += '<div class="transfer-info-item">';
                 html += '<span class="transfer-info-label">本地监听:</span>';
@@ -753,7 +819,8 @@
 
         // 根据配置更新UI
         updateUI: function (config) {
-            var enabledFeatures = config.enabled_features;
+            if (!config) return;
+            var enabledFeatures = config.enabled_features || {};
             
             // 获取所有标签按钮和面板
             var tabs = ['transfer', 'client', 'server', 'tools', 'notepad'];
@@ -821,6 +888,24 @@
                 } else {
                     panel.classList.remove('active');
                 }
+            }
+        },
+
+        // 切换主题
+        toggleTheme: function () {
+            var body = document.body;
+            var themeToggle = document.getElementById('theme-toggle');
+            
+            if (body.classList.contains('light-theme')) {
+                // 切换到深色主题
+                body.classList.remove('light-theme');
+                themeToggle.textContent = '浅色主题';
+                this.log('主题已切换为深色', 'info');
+            } else {
+                // 切换到浅色主题
+                body.classList.add('light-theme');
+                themeToggle.textContent = '深色主题';
+                this.log('主题已切换为浅色', 'info');
             }
         }
     };

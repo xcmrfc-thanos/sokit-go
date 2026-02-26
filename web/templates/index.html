@@ -4,6 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Sokit - TCP/UDP 网络通信工具</title>
+    <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
     <link rel="stylesheet" href="/static/css/style.css">
     <!--[if lt IE 9]>
     <script src="/static/js/html5shiv.min.js"></script>
@@ -14,8 +15,9 @@
     <div class="container">
         <header>
             <h1>Sokit - TCP/UDP 网络通信工具</h1>
-            <div class="connection-status">
-                <span id="connection-status">未连接</span>
+            <div class="connection-status-wrap">
+                <span id="connection-status" class="connection-status">未连接</span>
+                <button id="theme-toggle" class="theme-toggle">浅色主题</button>
             </div>
         </header>
 
@@ -135,7 +137,7 @@
                 <div class="panel-grid">
                     <!-- 创建新转发 -->
                     <div class="panel">
-                        <h3>🚀 创建新转发</h3>
+                        <h3>创建新转发</h3>
                         <div class="form-group">
                             <label for="new-transfer-name">转发名称:</label>
                             <input type="text" id="new-transfer-name" placeholder="例如：Web服务转发" value="">
@@ -175,7 +177,7 @@
 
                     <!-- 转发列表 -->
                     <div class="panel">
-                        <h3>📋 转发列表</h3>
+                        <h3>转发列表</h3>
                         <div id="transfer-list-container">
                             <div class="transfer-list">
                                 <div class="empty-state">
@@ -193,23 +195,25 @@
 
                 <!-- 转发详情 -->
                 <div class="panel full-width">
-                    <h3>📊 转发统计</h3>
-                    <div class="stats-display">
-                        <div class="stat-item">
-                            <label>总转发数:</label>
-                            <span id="total-transfers">0</span>
-                        </div>
-                        <div class="stat-item">
-                            <label>运行中:</label>
-                            <span id="running-transfers">0</span>
-                        </div>
-                        <div class="stat-item">
-                            <label>总连接数:</label>
-                            <span id="total-connections">0</span>
-                        </div>
-                        <div class="stat-item">
-                            <label>传输字节:</label>
-                            <span id="total-bytes">0 B</span>
+                    <h3>转发统计</h3>
+                    <div class="stats-section stats-section-inline">
+                        <div class="stats-display">
+                            <div class="stat-item">
+                                <label>总转发数</label>
+                                <span id="total-transfers">0</span>
+                            </div>
+                            <div class="stat-item">
+                                <label>运行中</label>
+                                <span id="running-transfers">0</span>
+                            </div>
+                            <div class="stat-item">
+                                <label>总连接数</label>
+                                <span id="total-connections">0</span>
+                            </div>
+                            <div class="stat-item">
+                                <label>传输字节</label>
+                                <span id="total-bytes">0 B</span>
+                            </div>
                         </div>
                     </div>
                 </div>
@@ -242,31 +246,31 @@
                         <div class="stats-section">
                             <div class="stats-display">
                                 <div class="stat-item">
-                                    <label>发送字节:</label>
+                                    <label>发送字节</label>
                                     <span id="stat-bytes-sent">0 B</span>
                                 </div>
                                 <div class="stat-item">
-                                    <label>接收字节:</label>
+                                    <label>接收字节</label>
                                     <span id="stat-bytes-received">0 B</span>
                                 </div>
                                 <div class="stat-item">
-                                    <label>发送速率:</label>
+                                    <label>发送速率</label>
                                     <span id="stat-send-rate">0 B/s</span>
                                 </div>
                                 <div class="stat-item">
-                                    <label>接收速率:</label>
+                                    <label>接收速率</label>
                                     <span id="stat-receive-rate">0 B/s</span>
                                 </div>
                                 <div class="stat-item">
-                                    <label>活动连接:</label>
+                                    <label>活动连接</label>
                                     <span id="stat-active-connections">0</span>
                                 </div>
                                 <div class="stat-item">
-                                    <label>总连接数:</label>
+                                    <label>总连接数</label>
                                     <span id="stat-total-connections">0</span>
                                 </div>
                                 <div class="stat-item">
-                                    <label>运行时间:</label>
+                                    <label>运行时间</label>
                                     <span id="stat-uptime">0s</span>
                                 </div>
                             </div>

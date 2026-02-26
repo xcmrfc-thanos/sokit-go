@@ -2,6 +2,7 @@ package network
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -208,21 +209,44 @@ func (t *Transfer) handleConnection(clientConn net.Conn) {
 		clientConn.Close()
 		t.connMutex.Lock()
 		delete(t.connections, clientConn)
-		atomic.AddInt64(&t.activeConnections, -1)
-		atomic.AddInt64(&t.currentConnections, -1)
+		// 检查转发是否已经停止，如果已停止则不再减少连接数（因为Stop方法已经重置为0）
+		t.mutex.RLock()
+		running := t.isRunning
+		t.mutex.RUnlock()
+		if running {
+			atomic.AddInt64(&t.activeConnections, -1)
+			atomic.AddInt64(&t.currentConnections, -1)
+		}
 		t.connMutex.Unlock()
 	}()
 
-	// 连接到目标服务器（currentConnections 已在 acceptConnections 中 +1）
+	// 连接到目标服务器（失败时重试几次，避免临时 DNS/网络抖动直接断开）
 	transferConfig := t.config.GetTransferConfig()
 	dialer := &net.Dialer{
 		Timeout: time.Duration(transferConfig.WriteTimeout) * time.Second,
 	}
+	const dialRetries = 3
+	const dialRetryInterval = 1 * time.Second
 
-	targetConn, err := dialer.DialContext(t.ctx, "tcp", t.targetAddr)
+	var targetConn net.Conn
+	var err error
+	for attempt := 0; attempt < dialRetries; attempt++ {
+		select {
+		case <-t.ctx.Done():
+			return
+		default:
+		}
+		targetConn, err = dialer.DialContext(t.ctx, "tcp", t.targetAddr)
+		if err == nil {
+			break
+		}
+		if attempt < dialRetries-1 {
+			time.Sleep(dialRetryInterval)
+		}
+	}
 	if err != nil {
 		if t.OnError != nil {
-			t.OnError(fmt.Errorf("连接目标服务器失败: %v", err))
+			t.OnError(fmt.Errorf("连接目标服务器失败 [%s]: %v", t.targetAddr, err))
 		}
 		return
 	}
@@ -246,6 +270,19 @@ func (t *Transfer) handleConnection(clientConn net.Conn) {
 	case <-errChan:
 	case <-t.ctx.Done():
 	}
+}
+
+// isClosedConnError 判断是否为「连接已关闭」类错误（对端或本端关闭，属正常断开）
+func isClosedConnError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	s := err.Error()
+	return strings.Contains(s, "use of closed network connection") ||
+		strings.Contains(s, "connection reset by peer")
 }
 
 // forwardData 转发数据
@@ -275,6 +312,10 @@ func (t *Transfer) forwardData(src, dst net.Conn, direction string) error {
 			if err == io.EOF {
 				return nil
 			}
+			// 对端或本端已关闭连接，视为正常断开，不报错避免刷屏
+			if isClosedConnError(err) {
+				return nil
+			}
 			if t.OnError != nil && t.isRunning {
 				t.OnError(fmt.Errorf("读取数据失败 [%s]: %v", direction, err))
 			}
@@ -287,6 +328,9 @@ func (t *Transfer) forwardData(src, dst net.Conn, direction string) error {
 
 			_, err = dst.Write(buffer[:n])
 			if err != nil {
+				if isClosedConnError(err) {
+					return nil
+				}
 				if t.OnError != nil && t.isRunning {
 					t.OnError(fmt.Errorf("写入数据失败 [%s]: %v", direction, err))
 				}

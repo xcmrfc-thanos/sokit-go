@@ -32,21 +32,33 @@ func NewConnection(id string, conn net.Conn, protocol string) *Connection {
 	}
 }
 
+// GetIsActive 线程安全地读取连接是否活跃（避免 receiveTCPData 与 Close 的 data race）
+func (c *Connection) GetIsActive() bool {
+	c.mutex.RLock()
+	defer c.mutex.RUnlock()
+	return c.IsActive && c.Conn != nil
+}
+
 // Send 发送数据到客户端
 func (c *Connection) Send(data []byte) error {
 	c.mutex.RLock()
-	defer c.mutex.RUnlock()
-
 	if !c.IsActive || c.Conn == nil {
+		c.mutex.RUnlock()
 		return fmt.Errorf("连接已断开")
 	}
+	conn := c.Conn
+	c.mutex.RUnlock()
 
-	_, err := c.Conn.Write(data)
+	_, err := conn.Write(data)
 	if err != nil {
-		c.IsActive = false
-		if c.OnDisconnected != nil {
-			c.OnDisconnected()
+		c.mutex.Lock()
+		if c.IsActive && c.Conn != nil {
+			c.IsActive = false
+			if c.OnDisconnected != nil {
+				c.OnDisconnected()
+			}
 		}
+		c.mutex.Unlock()
 		return fmt.Errorf("发送数据失败: %v", err)
 	}
 
@@ -331,14 +343,19 @@ func (s *Server) acceptUDPConnections() {
 func (s *Server) receiveTCPData(conn *Connection) {
 	buffer := make([]byte, 4096)
 
-	for conn.IsActive {
-		// 设置读取超时
-		err := conn.Conn.SetReadDeadline(time.Now().Add(1 * time.Second))
-		if err != nil {
+	for conn.GetIsActive() {
+		conn.mutex.RLock()
+		netConn := conn.Conn
+		conn.mutex.RUnlock()
+		if netConn == nil {
 			break
 		}
 
-		n, err := conn.Conn.Read(buffer)
+		if err := netConn.SetReadDeadline(time.Now().Add(1 * time.Second)); err != nil {
+			break
+		}
+
+		n, err := netConn.Read(buffer)
 		if err != nil {
 			break
 		}
@@ -350,7 +367,6 @@ func (s *Server) receiveTCPData(conn *Connection) {
 		}
 	}
 
-	// 连接断开
 	conn.Close()
 }
 

@@ -3,11 +3,15 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -32,16 +36,16 @@ type WebApp struct {
 	clients      map[*websocket.Conn]*ClientInfo
 	broadcast    chan []byte
 	clientsMutex sync.RWMutex
-	// 频率限制相关字段
-	lastDataBroadcast  time.Time
+	ctx          context.Context
+	cancel       context.CancelFunc
+	// 数据广播限制
 	dataBroadcastMutex sync.Mutex
+	lastDataBroadcast  time.Time
 	// 工具组件
 	dataFormat *utils.DataFormat
 	statistics *utils.Statistics
-	// 日志管理器
-	logger *utils.Logger
-	// 数据库管理器
-	database *utils.Database
+	logger     *utils.Logger
+	database   *utils.Database
 }
 
 // Config 配置数据模型（已废弃，使用新的配置管理器）
@@ -62,11 +66,14 @@ type WebSocketMessage struct {
 
 // NewWebApp 创建新的Web应用程序
 func NewWebApp() *WebApp {
+	ctx, cancel := context.WithCancel(context.Background())
 	app := &WebApp{
 		manager:   network.NewNetworkManager(),
 		upgrader:  websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }},
 		clients:   make(map[*websocket.Conn]*ClientInfo),
 		broadcast: make(chan []byte, 1024),
+		ctx:       ctx,
+		cancel:    cancel,
 	}
 
 	// 初始化组件
@@ -75,7 +82,33 @@ func NewWebApp() *WebApp {
 	// 设置网络管理器回调
 	app.setupManagerCallbacks()
 
+	// 从数据库恢复转发列表，避免重启后「之前添加的转发服务消失」
+	app.loadTransfersFromDB()
+
 	return app
+}
+
+// loadTransfersFromDB 从数据库加载转发记录到内存，重启后列表不丢失
+func (app *WebApp) loadTransfersFromDB() {
+	records, err := app.database.GetTransferRecords()
+	if err != nil {
+		app.logger.Warn("加载转发配置失败: %v", err)
+		return
+	}
+	if len(records) == 0 {
+		return
+	}
+	for i := range records {
+		r := &records[i]
+		_, err := app.manager.CreateTransferWithID(
+			fmt.Sprintf("transfer_%d", r.ID),
+			r.Name, r.LocalHost, r.LocalPort, r.TargetHost, r.TargetPort, r.Protocol,
+		)
+		if err != nil {
+			app.logger.Warn("恢复转发记录失败 %s: %v", r.Name, err)
+		}
+	}
+	app.logger.Info("已从数据库恢复 %d 个转发配置", len(records))
 }
 
 // initComponents 初始化组件
@@ -258,6 +291,20 @@ func (app *WebApp) broadcastMessage(msgType string, data interface{}) {
 	}
 }
 
+// isClosedOrTimeout 判断是否为连接已关闭或 I/O 超时（客户端断开、写超时等，属常见情况）
+func isClosedOrTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	s := err.Error()
+	return strings.Contains(s, "use of closed network connection") ||
+		strings.Contains(s, "i/o timeout") ||
+		strings.Contains(s, "connection reset by peer")
+}
+
 // handleWebSocket 处理WebSocket连接
 func (app *WebApp) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	conn, err := app.upgrader.Upgrade(w, r, nil)
@@ -282,9 +329,10 @@ func (app *WebApp) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		var msg WebSocketMessage
 		err := conn.ReadJSON(&msg)
 		if err != nil {
-			// 检查是否是WebSocket正常关闭错误
 			if websocket.IsCloseError(err, websocket.CloseGoingAway, websocket.CloseNormalClosure, websocket.CloseNoStatusReceived) {
 				app.logger.Info("WebSocket客户端正常断开连接")
+			} else if isClosedOrTimeout(err) {
+				app.logger.Info("WebSocket客户端断开连接: %v", err)
 			} else {
 				app.logger.Error("WebSocket读取错误: %v", err)
 			}
@@ -314,17 +362,53 @@ func (app *WebApp) safeWriteJSON(conn *websocket.Conn, msg WebSocketMessage) err
 	return conn.WriteJSON(msg)
 }
 
+// getMsgData 安全获取 msg.Data 的 map，避免异常报文导致 panic
+func getMsgData(msg *WebSocketMessage) (map[string]interface{}, bool) {
+	if msg == nil || msg.Data == nil {
+		return nil, false
+	}
+	m, ok := msg.Data.(map[string]interface{})
+	return m, ok
+}
+
+// getStr 从 map 中安全取 string
+func getStr(m map[string]interface{}, key string) string {
+	if m == nil {
+		return ""
+	}
+	v, _ := m[key].(string)
+	return v
+}
+
+// getStrOrSprint 取 string 或数字转 string（JSON 中数字为 float64）
+func getStrOrSprint(m map[string]interface{}, key string) string {
+	if m == nil {
+		return ""
+	}
+	if s, ok := m[key].(string); ok {
+		return s
+	}
+	return fmt.Sprint(m[key])
+}
+
 // handleWebSocketMessage 处理WebSocket消息
 func (app *WebApp) handleWebSocketMessage(conn *websocket.Conn, msg *WebSocketMessage) {
+	if msg == nil {
+		return
+	}
 	switch msg.Type {
 	// === 客户端管理 ===
 	case "create_client":
-		data := msg.Data.(map[string]interface{})
+		data, ok := getMsgData(msg)
+		if !ok {
+			app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": "无效的请求数据"}})
+			return
+		}
 		instance, err := app.manager.CreateClient(
-			data["name"].(string),
-			data["host"].(string),
-			data["port"].(string),
-			data["protocol"].(string),
+			getStr(data, "name"),
+			getStr(data, "host"),
+			getStr(data, "port"),
+			getStr(data, "protocol"),
 		)
 		if err != nil {
 			app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": err.Error()}})
@@ -335,29 +419,45 @@ func (app *WebApp) handleWebSocketMessage(conn *websocket.Conn, msg *WebSocketMe
 		}
 
 	case "start_client":
-		data := msg.Data.(map[string]interface{})
-		err := app.manager.StartClient(data["id"].(string))
+		data, ok := getMsgData(msg)
+		if !ok {
+			app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": "无效的请求数据"}})
+			return
+		}
+		err := app.manager.StartClient(getStr(data, "id"))
 		if err != nil {
 			app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": err.Error()}})
 		}
 
 	case "stop_client":
-		data := msg.Data.(map[string]interface{})
-		err := app.manager.StopClient(data["id"].(string))
+		data, ok := getMsgData(msg)
+		if !ok {
+			app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": "无效的请求数据"}})
+			return
+		}
+		err := app.manager.StopClient(getStr(data, "id"))
 		if err != nil {
 			app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": err.Error()}})
 		}
 
 	case "delete_client":
-		data := msg.Data.(map[string]interface{})
-		err := app.manager.DeleteClient(data["id"].(string))
+		data, ok := getMsgData(msg)
+		if !ok {
+			app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": "无效的请求数据"}})
+			return
+		}
+		err := app.manager.DeleteClient(getStr(data, "id"))
 		if err != nil {
 			app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": err.Error()}})
 		}
 
 	case "send_to_client":
-		data := msg.Data.(map[string]interface{})
-		err := app.manager.SendToClient(data["id"].(string), data["message"].(string))
+		data, ok := getMsgData(msg)
+		if !ok {
+			app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": "无效的请求数据"}})
+			return
+		}
+		err := app.manager.SendToClient(getStr(data, "id"), getStr(data, "message"))
 		if err != nil {
 			app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": err.Error()}})
 		}
@@ -370,7 +470,11 @@ func (app *WebApp) handleWebSocketMessage(conn *websocket.Conn, msg *WebSocketMe
 
 	// === 兼容旧的单实例API ===
 	case "client_connect":
-		data := msg.Data.(map[string]interface{})
+		data, ok := getMsgData(msg)
+		if !ok {
+			app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": "无效的请求数据"}})
+			return
+		}
 		// 查找第一个客户端实例或创建新的
 		clients := app.manager.ListClients()
 		var clientID string
@@ -378,7 +482,7 @@ func (app *WebApp) handleWebSocketMessage(conn *websocket.Conn, msg *WebSocketMe
 			clientID = clients[0].ID
 		} else {
 			instance, err := app.manager.CreateClient("默认客户端",
-				data["host"].(string), data["port"].(string), data["protocol"].(string))
+				getStr(data, "host"), getStr(data, "port"), getStr(data, "protocol"))
 			if err != nil {
 				app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": err.Error()}})
 				return
@@ -397,10 +501,14 @@ func (app *WebApp) handleWebSocketMessage(conn *websocket.Conn, msg *WebSocketMe
 		}
 
 	case "client_send":
-		data := msg.Data.(map[string]interface{})
+		data, ok := getMsgData(msg)
+		if !ok {
+			app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": "无效的请求数据"}})
+			return
+		}
 		clients := app.manager.ListClients()
 		if len(clients) > 0 {
-			err := app.manager.SendToClient(clients[0].ID, data["message"].(string))
+			err := app.manager.SendToClient(clients[0].ID, getStr(data, "message"))
 			if err != nil {
 				app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": err.Error()}})
 			}
@@ -410,11 +518,15 @@ func (app *WebApp) handleWebSocketMessage(conn *websocket.Conn, msg *WebSocketMe
 
 	// === 服务器管理 ===
 	case "create_server":
-		data := msg.Data.(map[string]interface{})
+		data, ok := getMsgData(msg)
+		if !ok {
+			app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": "无效的请求数据"}})
+			return
+		}
 		instance, err := app.manager.CreateServer(
-			data["name"].(string),
-			data["port"].(string),
-			data["protocol"].(string),
+			getStr(data, "name"),
+			getStr(data, "port"),
+			getStr(data, "protocol"),
 		)
 		if err != nil {
 			app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": err.Error()}})
@@ -425,29 +537,45 @@ func (app *WebApp) handleWebSocketMessage(conn *websocket.Conn, msg *WebSocketMe
 		}
 
 	case "start_server":
-		data := msg.Data.(map[string]interface{})
-		err := app.manager.StartServer(data["id"].(string))
+		data, ok := getMsgData(msg)
+		if !ok {
+			app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": "无效的请求数据"}})
+			return
+		}
+		err := app.manager.StartServer(getStr(data, "id"))
 		if err != nil {
 			app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": err.Error()}})
 		}
 
 	case "stop_server":
-		data := msg.Data.(map[string]interface{})
-		err := app.manager.StopServer(data["id"].(string))
+		data, ok := getMsgData(msg)
+		if !ok {
+			app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": "无效的请求数据"}})
+			return
+		}
+		err := app.manager.StopServer(getStr(data, "id"))
 		if err != nil {
 			app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": err.Error()}})
 		}
 
 	case "delete_server":
-		data := msg.Data.(map[string]interface{})
-		err := app.manager.DeleteServer(data["id"].(string))
+		data, ok := getMsgData(msg)
+		if !ok {
+			app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": "无效的请求数据"}})
+			return
+		}
+		err := app.manager.DeleteServer(getStr(data, "id"))
 		if err != nil {
 			app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": err.Error()}})
 		}
 
 	case "send_to_server":
-		data := msg.Data.(map[string]interface{})
-		err := app.manager.SendToServer(data["id"].(string), data["message"].(string))
+		data, ok := getMsgData(msg)
+		if !ok {
+			app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": "无效的请求数据"}})
+			return
+		}
+		err := app.manager.SendToServer(getStr(data, "id"), getStr(data, "message"))
 		if err != nil {
 			app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": err.Error()}})
 		}
@@ -460,9 +588,13 @@ func (app *WebApp) handleWebSocketMessage(conn *websocket.Conn, msg *WebSocketMe
 
 	// === 兼容旧的单实例API ===
 	case "server_start":
-		data := msg.Data.(map[string]interface{})
-		port := data["port"].(string)
-		protocol := data["protocol"].(string)
+		data, ok := getMsgData(msg)
+		if !ok {
+			app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": "无效的请求数据"}})
+			return
+		}
+		port := getStr(data, "port")
+		protocol := getStr(data, "protocol")
 
 		app.logger.Info("收到服务器启动请求，端口: %s, 协议: %s", port, protocol)
 
@@ -491,10 +623,14 @@ func (app *WebApp) handleWebSocketMessage(conn *websocket.Conn, msg *WebSocketMe
 		}
 
 	case "server_send":
-		data := msg.Data.(map[string]interface{})
+		data, ok := getMsgData(msg)
+		if !ok {
+			app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": "无效的请求数据"}})
+			return
+		}
 		servers := app.manager.ListServers()
 		if len(servers) > 0 {
-			err := app.manager.SendToServer(servers[0].ID, data["message"].(string))
+			err := app.manager.SendToServer(servers[0].ID, getStr(data, "message"))
 			if err != nil {
 				app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": err.Error()}})
 			}
@@ -512,40 +648,45 @@ func (app *WebApp) handleWebSocketMessage(conn *websocket.Conn, msg *WebSocketMe
 
 	// === 新的多实例转发管理 ===
 	case "transfer_create":
-		data, ok := msg.Data.(map[string]interface{})
+		data, ok := getMsgData(msg)
 		if !ok {
 			app.safeWriteJSON(conn, WebSocketMessage{Type: "transfer_create_failed", Data: map[string]interface{}{"error": "无效的数据格式"}})
 			return
 		}
 
-		// 安全的类型转换
-		name, _ := data["name"].(string)
-		localHost, _ := data["local_host"].(string)
-		targetHost, _ := data["target_host"].(string)
-		protocol, _ := data["protocol"].(string)
+		name := getStr(data, "name")
+		localHost := getStr(data, "local_host")
+		localPort := getStrOrSprint(data, "local_port")
+		targetHost := getStr(data, "target_host")
+		targetPort := getStrOrSprint(data, "target_port")
+		protocol := getStr(data, "protocol")
 
-		if name == "" || localHost == "" || targetHost == "" || protocol == "" {
-			app.safeWriteJSON(conn, WebSocketMessage{Type: "transfer_create_failed", Data: map[string]interface{}{"error": "缺少必需的参数"}})
+		if name == "" || localHost == "" || localPort == "" || targetHost == "" || targetPort == "" || protocol == "" || localPort == "<nil>" || targetPort == "<nil>" {
+			app.safeWriteJSON(conn, WebSocketMessage{Type: "transfer_create_failed", Data: map[string]interface{}{"error": "缺少必需的参数（名称、本地/目标地址与端口、协议）"}})
 			return
 		}
 
-		instance, err := app.manager.CreateTransfer(
-			name,
-			localHost,
-			fmt.Sprint(data["local_port"]),
-			targetHost,
-			fmt.Sprint(data["target_port"]),
-			protocol,
-		)
-		if err != nil {
-			app.safeWriteJSON(conn, WebSocketMessage{Type: "transfer_create_failed", Data: map[string]interface{}{"error": err.Error()}})
+		// 先持久化到数据库，再创建内存实例（ID 与 DB 一致，重启可恢复）
+		record := &utils.TransferRecord{
+			Name: name, LocalHost: localHost, LocalPort: localPort,
+			TargetHost: targetHost, TargetPort: targetPort, Protocol: protocol,
+		}
+		if err := app.database.SaveTransferRecord(record); err != nil {
+			app.safeWriteJSON(conn, WebSocketMessage{Type: "transfer_create_failed", Data: map[string]interface{}{"error": "保存配置失败: " + err.Error()}})
 		} else {
-			app.safeWriteJSON(conn, WebSocketMessage{Type: "transfer_created", Data: map[string]interface{}{"name": instance.Name}})
-			// 自动发送更新的转发列表
-			transfers := app.manager.ListTransfers()
-			app.safeWriteJSON(conn, WebSocketMessage{Type: "transfer_list", Data: map[string]interface{}{
-				"transfers": transfers,
-			}})
+			instance, err := app.manager.CreateTransferWithID(
+				fmt.Sprintf("transfer_%d", record.ID),
+				record.Name, record.LocalHost, record.LocalPort, record.TargetHost, record.TargetPort, record.Protocol,
+			)
+			if err != nil {
+				app.safeWriteJSON(conn, WebSocketMessage{Type: "transfer_create_failed", Data: map[string]interface{}{"error": err.Error()}})
+			} else {
+				app.safeWriteJSON(conn, WebSocketMessage{Type: "transfer_created", Data: map[string]interface{}{"name": instance.Name}})
+				transfers := app.manager.ListTransfers()
+				app.safeWriteJSON(conn, WebSocketMessage{Type: "transfer_list", Data: map[string]interface{}{
+					"transfers": transfers,
+				}})
+			}
 		}
 
 	case "transfer_start":
@@ -571,19 +712,36 @@ func (app *WebApp) handleWebSocketMessage(conn *websocket.Conn, msg *WebSocketMe
 			}
 		}
 		// 兼容旧的单实例API
-		data := msg.Data.(map[string]interface{})
-		// 查找第一个转发实例或创建新的
+		data, _ := msg.Data.(map[string]interface{})
+		if data == nil {
+			app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": "无效的请求数据"}})
+			return
+		}
 		transfers := app.manager.ListTransfers()
 		var transferID string
 		if len(transfers) > 0 {
 			transferID = transfers[0].ID
 		} else {
-			instance, err := app.manager.CreateTransfer("默认转发",
-				data["local_host"].(string),
-				data["local_port"].(string),
-				data["target_host"].(string),
-				data["target_port"].(string),
-				data["protocol"].(string),
+			localHost, _ := data["local_host"].(string)
+			localPort, _ := data["local_port"].(string)
+			targetHost, _ := data["target_host"].(string)
+			targetPort, _ := data["target_port"].(string)
+			protocol, _ := data["protocol"].(string)
+			if localHost == "" || localPort == "" || targetHost == "" || targetPort == "" || protocol == "" {
+				app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": "缺少转发参数"}})
+				return
+			}
+			record := &utils.TransferRecord{
+				Name: "默认转发", LocalHost: localHost, LocalPort: localPort,
+				TargetHost: targetHost, TargetPort: targetPort, Protocol: protocol,
+			}
+			if err := app.database.SaveTransferRecord(record); err != nil {
+				app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": "保存配置失败: " + err.Error()}})
+				return
+			}
+			instance, err := app.manager.CreateTransferWithID(
+				fmt.Sprintf("transfer_%d", record.ID),
+				record.Name, record.LocalHost, record.LocalPort, record.TargetHost, record.TargetPort, record.Protocol,
 			)
 			if err != nil {
 				app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": err.Error()}})
@@ -648,12 +806,17 @@ func (app *WebApp) handleWebSocketMessage(conn *websocket.Conn, msg *WebSocketMe
 			return
 		}
 
+		// 从 DB 删除记录（ID 格式为 transfer_123）
+		if strings.HasPrefix(idStr, "transfer_") {
+			if n, e := strconv.ParseUint(strings.TrimPrefix(idStr, "transfer_"), 10, 64); e == nil {
+				_ = app.database.DeleteTransferRecord(uint(n))
+			}
+		}
 		err := app.manager.DeleteTransfer(idStr)
 		if err != nil {
 			app.safeWriteJSON(conn, WebSocketMessage{Type: "transfer_error", Data: map[string]interface{}{"error": err.Error()}})
 		} else {
 			app.safeWriteJSON(conn, WebSocketMessage{Type: "transfer_deleted", Data: map[string]interface{}{"id": idStr}})
-			// 自动发送更新的转发列表
 			transfers := app.manager.ListTransfers()
 			app.safeWriteJSON(conn, WebSocketMessage{Type: "transfer_list", Data: map[string]interface{}{
 				"transfers": transfers,
@@ -706,8 +869,12 @@ func (app *WebApp) handleWebSocketMessage(conn *websocket.Conn, msg *WebSocketMe
 		}})
 
 	case "convert_ascii_to_hex":
-		data := msg.Data.(map[string]interface{})
-		input := data["input"].(string)
+		data, ok := getMsgData(msg)
+		if !ok {
+			app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": "无效的请求数据"}})
+			return
+		}
+		input := getStr(data, "input")
 		result, err := app.dataFormat.ASCII2Hex(input)
 		if err != nil {
 			app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": err.Error()}})
@@ -722,8 +889,12 @@ func (app *WebApp) handleWebSocketMessage(conn *websocket.Conn, msg *WebSocketMe
 		}
 
 	case "convert_hex_to_ascii":
-		data := msg.Data.(map[string]interface{})
-		input := data["input"].(string)
+		data, ok := getMsgData(msg)
+		if !ok {
+			app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": "无效的请求数据"}})
+			return
+		}
+		input := getStr(data, "input")
 		result, err := app.dataFormat.Hex2ASCII(input)
 		if err != nil {
 			app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": err.Error()}})
@@ -775,8 +946,12 @@ func (app *WebApp) handleWebSocketMessage(conn *websocket.Conn, msg *WebSocketMe
 		})
 
 	case "set_config":
-		data := msg.Data.(map[string]interface{})
-		app.setConfig(data["section"].(string), data["key"].(string), data["value"].(string))
+		data, ok := getMsgData(msg)
+		if !ok {
+			app.safeWriteJSON(conn, WebSocketMessage{Type: "error", Data: map[string]interface{}{"message": "无效的请求数据"}})
+			return
+		}
+		app.setConfig(getStr(data, "section"), getStr(data, "key"), getStr(data, "value"))
 	}
 }
 
@@ -813,33 +988,81 @@ func (app *WebApp) setupRoutes() *mux.Router {
 	return r
 }
 
-// handleBroadcast 处理广播消息
+// handleBroadcast 处理广播消息（单 goroutine 顺序写，避免每消息每客户端起 goroutine）
 func (app *WebApp) handleBroadcast() {
+	const writeTimeout = 3 * time.Second
 	for {
 		message := <-app.broadcast
 		app.clientsMutex.RLock()
-		for conn, clientInfo := range app.clients {
-			go func(conn *websocket.Conn, clientInfo *ClientInfo, message []byte) {
-				clientInfo.mutex.Lock()
-				defer clientInfo.mutex.Unlock()
-
-				err := conn.WriteMessage(websocket.TextMessage, message)
-				if err != nil {
-					app.logger.Error("WebSocket写入失败: %v", err)
-					conn.Close()
-					app.clientsMutex.Lock()
-					delete(app.clients, conn)
-					app.clientsMutex.Unlock()
-				}
-			}(conn, clientInfo, message)
+		snapshot := make([]struct {
+			conn *websocket.Conn
+			info *ClientInfo
+		}, 0, len(app.clients))
+		for conn, info := range app.clients {
+			snapshot = append(snapshot, struct {
+				conn *websocket.Conn
+				info *ClientInfo
+			}{conn, info})
 		}
 		app.clientsMutex.RUnlock()
+
+		var toRemove []*websocket.Conn
+		for i := range snapshot {
+			snapshot[i].info.mutex.Lock()
+			deadline := time.Now().Add(writeTimeout)
+			_ = snapshot[i].conn.SetWriteDeadline(deadline)
+			err := snapshot[i].conn.WriteMessage(websocket.TextMessage, message)
+			snapshot[i].info.mutex.Unlock()
+			if err != nil {
+				if isClosedOrTimeout(err) {
+					app.logger.Info("WebSocket写入失败(连接已关闭或超时): %v", err)
+				} else {
+					app.logger.Error("WebSocket写入失败: %v", err)
+				}
+				_ = snapshot[i].conn.Close()
+				toRemove = append(toRemove, snapshot[i].conn)
+			}
+		}
+		if len(toRemove) > 0 {
+			app.clientsMutex.Lock()
+			for _, conn := range toRemove {
+				delete(app.clients, conn)
+			}
+			app.clientsMutex.Unlock()
+		}
+	}
+}
+
+// runTransferListTicker 定期向所有客户端推送转发列表（连接数、传输字节等实时更新）
+func (app *WebApp) runTransferListTicker() {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-app.ctx.Done():
+			return
+		case <-ticker.C:
+			app.clientsMutex.RLock()
+			n := len(app.clients)
+			app.clientsMutex.RUnlock()
+			if n == 0 {
+				continue
+			}
+			transfers := app.manager.ListTransfers()
+			if len(transfers) == 0 {
+				continue
+			}
+			app.broadcastMessage("transfer_list", map[string]interface{}{
+				"transfers": transfers,
+			})
+		}
 	}
 }
 
 // run 运行Web服务器
 func (app *WebApp) run() {
 	go app.handleBroadcast()
+	go app.runTransferListTicker()
 	r := app.setupRoutes()
 
 	config := utils.GetConfig()
@@ -872,40 +1095,29 @@ func (app *WebApp) run() {
 
 // shutdown 优雅关闭应用程序
 func (app *WebApp) shutdown(server *http.Server) {
-	// 创建超时上下文
+	app.cancel()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-
-	// 关闭HTTP服务器
 	if err := server.Shutdown(ctx); err != nil {
 		app.logger.Error("服务器关闭失败: %v", err)
 	}
 
-	// 停止所有转发
-	transfers := app.manager.ListTransfers()
-	for _, transfer := range transfers {
-		if transfer.Status == network.StatusRunning {
-			app.logger.Info("停止转发: %s", transfer.Name)
-			app.manager.StopTransfer(transfer.ID)
-		}
+	// 停止所有转发（在持锁下取运行中 ID，避免无锁读 Status 的 data race）
+	for _, id := range app.manager.GetRunningTransferIDs() {
+		app.logger.Info("停止转发: %s", id)
+		_ = app.manager.StopTransfer(id)
 	}
 
 	// 停止所有服务器
-	servers := app.manager.ListServers()
-	for _, server := range servers {
-		if server.Status == network.StatusRunning {
-			app.logger.Info("停止服务器: %s", server.Name)
-			app.manager.StopServer(server.ID)
-		}
+	for _, id := range app.manager.GetRunningServerIDs() {
+		app.logger.Info("停止服务器: %s", id)
+		_ = app.manager.StopServer(id)
 	}
 
 	// 停止所有客户端
-	clients := app.manager.ListClients()
-	for _, client := range clients {
-		if client.Status == network.StatusRunning {
-			app.logger.Info("停止客户端: %s", client.Name)
-			app.manager.StopClient(client.ID)
-		}
+	for _, id := range app.manager.GetRunningClientIDs() {
+		app.logger.Info("停止客户端: %s", id)
+		_ = app.manager.StopClient(id)
 	}
 
 	// 关闭数据库连接

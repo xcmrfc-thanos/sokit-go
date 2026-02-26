@@ -558,12 +558,19 @@ func (m *NetworkManager) setupServerCallbacks(instance *ServerInstance) {
 
 // === 转发管理 ===
 
-// CreateTransfer 创建新的转发实例
+// CreateTransfer 创建新的转发实例（仅内存，用于兼容；持久化场景请用 CreateTransferWithID）
 func (m *NetworkManager) CreateTransfer(name, localHost, localPort, targetHost, targetPort, protocol string) (*TransferInstance, error) {
+	return m.CreateTransferWithID("", name, localHost, localPort, targetHost, targetPort, protocol)
+}
+
+// CreateTransferWithID 使用指定 ID 创建转发实例（ID 为空时自动生成，用于与 DB 一致）
+func (m *NetworkManager) CreateTransferWithID(id, name, localHost, localPort, targetHost, targetPort, protocol string) (*TransferInstance, error) {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 
-	id := fmt.Sprintf("transfer_%d", time.Now().UnixNano())
+	if id == "" {
+		id = fmt.Sprintf("transfer_%d", time.Now().UnixNano())
+	}
 
 	instance := &TransferInstance{
 		ID:               id,
@@ -581,9 +588,7 @@ func (m *NetworkManager) CreateTransfer(name, localHost, localPort, targetHost, 
 		BytesTransferred: 0,
 	}
 
-	// 设置回调
 	m.setupTransferCallbacks(instance)
-
 	m.transfers[id] = instance
 
 	if m.OnTransferEvent != nil {
@@ -796,4 +801,43 @@ func (m *NetworkManager) GetStats() map[string]interface{} {
 		"total_transfers":   len(m.transfers),
 		"running_transfers": runningTransfers,
 	}
+}
+
+// GetRunningTransferIDs 在持锁下返回所有运行中的转发 ID，供 shutdown 等使用，避免无锁读 Status
+func (m *NetworkManager) GetRunningTransferIDs() []string {
+	m.mutex.RLock()
+	defer m.mutex.RUnlock()
+	ids := make([]string, 0, len(m.transfers))
+	for _, inst := range m.transfers {
+		if inst.Status == StatusRunning {
+			ids = append(ids, inst.ID)
+		}
+	}
+	return ids
+}
+
+// GetRunningServerIDs 在持锁下返回所有运行中的服务端 ID
+func (m *NetworkManager) GetRunningServerIDs() []string {
+	m.mutex.RLock()
+	defer m.mutex.RUnlock()
+	ids := make([]string, 0, len(m.servers))
+	for _, inst := range m.servers {
+		if inst.Status == StatusRunning {
+			ids = append(ids, inst.ID)
+		}
+	}
+	return ids
+}
+
+// GetRunningClientIDs 在持锁下返回所有运行中的客户端 ID
+func (m *NetworkManager) GetRunningClientIDs() []string {
+	m.mutex.RLock()
+	defer m.mutex.RUnlock()
+	ids := make([]string, 0, len(m.clients))
+	for _, inst := range m.clients {
+		if inst.Status == StatusRunning {
+			ids = append(ids, inst.ID)
+		}
+	}
+	return ids
 }

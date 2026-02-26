@@ -1,0 +1,22 @@
+# IDE
+.idea/
+
+# 日志
+logs/
+
+# 本地文档
+docs/
+
+# 本地数据库
+sokit.db
+
+# 二进制与构建产物
+*.exe
+sokit-go
+*.test
+*.out
+
+# 依赖与临时
+vendor/
+*.log
+.DS_Store

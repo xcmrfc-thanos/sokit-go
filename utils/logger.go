@@ -183,20 +183,24 @@ func (l *Logger) Close() {
 // RotateLogFiles 轮转日志文件（每天一个文件）
 func (l *Logger) RotateLogFiles() {
 	l.mutex.Lock()
-	defer l.mutex.Unlock()
-
-	// 关闭现有文件
+	l.infoLogger = nil
+	l.warnLogger = nil
+	l.errorLogger = nil
 	if l.infoFile != nil {
 		l.infoFile.Close()
+		l.infoFile = nil
 	}
 	if l.warnFile != nil {
 		l.warnFile.Close()
+		l.warnFile = nil
 	}
 	if l.errorFile != nil {
 		l.errorFile.Close()
+		l.errorFile = nil
 	}
+	l.mutex.Unlock()
 
-	// 重新初始化（会创建新的日期文件）
+	// 重新打开新日期文件（init 内部会加锁，避免死锁）
 	l.init()
 }
 
