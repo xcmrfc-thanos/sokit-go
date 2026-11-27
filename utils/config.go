@@ -17,6 +17,7 @@ type Config struct {
 		ServerEnabled   bool
 		ToolsEnabled    bool
 		NotepadEnabled  bool
+		PortsEnabled    bool
 	}
 
 	// 转发功能配置
@@ -30,6 +31,7 @@ type Config struct {
 
 	// 服务器配置
 	Server struct {
+		ListenHost          string
 		DefaultPort         int
 		MaxClients          int
 		BroadcastBufferSize int
@@ -53,7 +55,12 @@ func GetConfig() *Config {
 	configOnce.Do(func() {
 		globalConfig = &Config{}
 		globalConfig.setDefaults()
-		globalConfig.loadFromFile("config.ini")
+		path := DataPath("config.ini")
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			// 首次运行：写出带注释的默认配置，便于用户找到并修改
+			_ = os.WriteFile(path, []byte(DefaultConfigINI), 0o644)
+		}
+		globalConfig.loadFromFile(path)
 		globalConfig.validate()
 	})
 	return globalConfig
@@ -64,12 +71,13 @@ func (c *Config) setDefaults() {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 
-	// 默认只启用转发功能
+	// 默认启用转发、客户端、服务端与工具；记事本默认关闭
 	c.Features.TransferEnabled = true
-	c.Features.ClientEnabled = false
-	c.Features.ServerEnabled = false
-	c.Features.ToolsEnabled = false
+	c.Features.ClientEnabled = true
+	c.Features.ServerEnabled = true
+	c.Features.ToolsEnabled = true
 	c.Features.NotepadEnabled = false
+	c.Features.PortsEnabled = false // 端口检测可结束进程，默认关闭
 
 	// 转发功能默认配置
 	c.Transfer.BufferSize = 8192
@@ -78,8 +86,9 @@ func (c *Config) setDefaults() {
 	c.Transfer.MaxConnections = 1000
 	c.Transfer.ConnectionReuse = true
 
-	// 服务器默认配置
-	c.Server.DefaultPort = 8088
+	// 服务器默认配置（Web 界面默认只监听本机，避免局域网内他人直接操控转发）
+	c.Server.ListenHost = "127.0.0.1"
+	c.Server.DefaultPort = 18088
 	c.Server.MaxClients = 500
 	c.Server.BroadcastBufferSize = 1000
 
@@ -162,6 +171,8 @@ func (c *Config) setFeatureValue(key, value string) {
 		c.Features.ToolsEnabled = boolValue
 	case "notepad_enabled":
 		c.Features.NotepadEnabled = boolValue
+	case "ports_enabled":
+		c.Features.PortsEnabled = boolValue
 	}
 }
 
@@ -192,6 +203,8 @@ func (c *Config) setTransferValue(key, value string) {
 // setServerValue 设置服务器配置
 func (c *Config) setServerValue(key, value string) {
 	switch key {
+	case "listen_host":
+		c.Server.ListenHost = value
 	case "default_port":
 		if intValue, err := strconv.Atoi(value); err == nil {
 			c.Server.DefaultPort = intValue
@@ -237,9 +250,18 @@ func (c *Config) IsFeatureEnabled(feature string) bool {
 		return c.Features.ToolsEnabled
 	case "notepad":
 		return c.Features.NotepadEnabled
+	case "ports":
+		return c.Features.PortsEnabled
 	default:
 		return false
 	}
+}
+
+// SetFeature 运行时开关功能模块（name 同 GetEnabledFeatures 的键）
+func (c *Config) SetFeature(name string, on bool) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	c.setFeatureValue(name+"_enabled", map[bool]string{true: "true", false: "false"}[on])
 }
 
 // GetTransferConfig 获取转发配置
@@ -257,6 +279,7 @@ func (c *Config) GetTransferConfig() struct {
 
 // GetServerConfig 获取服务器配置
 func (c *Config) GetServerConfig() struct {
+	ListenHost          string
 	DefaultPort         int
 	MaxClients          int
 	BroadcastBufferSize int
@@ -288,6 +311,7 @@ func (c *Config) GetEnabledFeatures() map[string]bool {
 		"server":   c.Features.ServerEnabled,
 		"tools":    c.Features.ToolsEnabled,
 		"notepad":  c.Features.NotepadEnabled,
+		"ports":    c.Features.PortsEnabled,
 	}
 }
 
@@ -326,8 +350,8 @@ func (c *Config) validate() {
 
 	// 验证服务器配置
 	if c.Server.DefaultPort < 1 || c.Server.DefaultPort > 65535 {
-		GetLogger().Warn("默认端口无效，设置为8080")
-		c.Server.DefaultPort = 8088
+		GetLogger().Warn("默认端口无效，设置为18088")
+		c.Server.DefaultPort = 18088
 	}
 
 	if c.Server.MaxClients < 1 {
@@ -346,5 +370,4 @@ func (c *Config) validate() {
 		c.Performance.StatsUpdateInterval = 1
 	}
 
-	GetLogger().Info("配置验证完成")
 }

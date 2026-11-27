@@ -1,37 +1,37 @@
 package utils
 
 import (
+	"context"
 	"fmt"
+	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-// Statistics 网络数据统计器
+// Statistics 网络数据统计器。
+// 计数器全部为原子操作，可在收发热路径上直接调用；速率由后台采样协程按固定间隔计算，
+// 因此多个页面同时轮询也不会互相干扰速率结果。
 type Statistics struct {
-	mutex sync.RWMutex
+	bytesSent       atomic.Int64
+	bytesReceived   atomic.Int64
+	packetsSent     atomic.Int64
+	packetsReceived atomic.Int64
 
-	// 基础统计
-	BytesSent       int64
-	BytesReceived   int64
-	PacketsSent     int64
-	PacketsReceived int64
+	totalConnections  atomic.Int64
+	activeConnections atomic.Int64
+	maxConnections    atomic.Int64
 
-	// 连接统计
-	TotalConnections  int64
-	ActiveConnections int64
-	MaxConnections    int64
+	startTime    atomic.Int64 // UnixNano
+	lastActivity atomic.Int64 // UnixNano
 
-	// 时间统计
-	StartTime    time.Time
-	LastActivity time.Time
+	sendRate    atomic.Uint64 // float64 bits，字节/秒
+	receiveRate atomic.Uint64
 
-	// 速率统计
-	LastResetTime     time.Time
-	LastBytesSent     int64
-	LastBytesReceived int64
-
-	// 历史记录（最近10个数据点）
-	History []StatSnapshot
+	sampleMu          sync.Mutex
+	lastSampleTime    time.Time
+	lastBytesSent     int64
+	lastBytesReceived int64
 }
 
 // StatSnapshot 统计快照
@@ -44,203 +44,152 @@ type StatSnapshot struct {
 	ActiveConns   int64
 }
 
+// TotalStats 总体统计
+type TotalStats struct {
+	BytesSent         int64         `json:"bytes_sent"`
+	BytesReceived     int64         `json:"bytes_received"`
+	PacketsSent       int64         `json:"packets_sent"`
+	PacketsReceived   int64         `json:"packets_received"`
+	TotalConnections  int64         `json:"total_connections"`
+	ActiveConnections int64         `json:"active_connections"`
+	MaxConnections    int64         `json:"max_connections"`
+	Uptime            time.Duration `json:"-"`
+}
+
 // NewStatistics 创建新的统计实例
 func NewStatistics() *Statistics {
+	s := &Statistics{}
 	now := time.Now()
-	return &Statistics{
-		StartTime:     now,
-		LastActivity:  now,
-		LastResetTime: now,
-		History:       make([]StatSnapshot, 0, 10),
+	s.startTime.Store(now.UnixNano())
+	s.lastActivity.Store(now.UnixNano())
+	s.lastSampleTime = now
+	return s
+}
+
+// Run 按 interval 采样速率，直到 ctx 结束
+func (s *Statistics) Run(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.Sample()
+		}
 	}
 }
 
+// Sample 计算自上次采样以来的收发速率
+func (s *Statistics) Sample() {
+	s.sampleMu.Lock()
+	defer s.sampleMu.Unlock()
+
+	now := time.Now()
+	sent, recv := s.bytesSent.Load(), s.bytesReceived.Load()
+	if d := now.Sub(s.lastSampleTime).Seconds(); d > 0 {
+		s.sendRate.Store(math.Float64bits(float64(sent-s.lastBytesSent) / d))
+		s.receiveRate.Store(math.Float64bits(float64(recv-s.lastBytesReceived) / d))
+	}
+	s.lastSampleTime, s.lastBytesSent, s.lastBytesReceived = now, sent, recv
+}
+
+func (s *Statistics) touch() { s.lastActivity.Store(time.Now().UnixNano()) }
+
 // RecordSent 记录发送的数据
 func (s *Statistics) RecordSent(bytes int64) {
-	s.mutex.Lock()
-	defer s.mutex.Unlock()
-
-	s.BytesSent += bytes
-	s.PacketsSent++
-	s.LastActivity = time.Now()
+	s.bytesSent.Add(bytes)
+	s.packetsSent.Add(1)
+	s.touch()
 }
 
 // RecordReceived 记录接收的数据
 func (s *Statistics) RecordReceived(bytes int64) {
-	s.mutex.Lock()
-	defer s.mutex.Unlock()
-
-	s.BytesReceived += bytes
-	s.PacketsReceived++
-	s.LastActivity = time.Now()
+	s.bytesReceived.Add(bytes)
+	s.packetsReceived.Add(1)
+	s.touch()
 }
 
 // RecordConnection 记录新连接
 func (s *Statistics) RecordConnection() {
-	s.mutex.Lock()
-	defer s.mutex.Unlock()
-
-	s.TotalConnections++
-	s.ActiveConnections++
-	if s.ActiveConnections > s.MaxConnections {
-		s.MaxConnections = s.ActiveConnections
+	s.totalConnections.Add(1)
+	active := s.activeConnections.Add(1)
+	for {
+		max := s.maxConnections.Load()
+		if active <= max || s.maxConnections.CompareAndSwap(max, active) {
+			break
+		}
 	}
-	s.LastActivity = time.Now()
+	s.touch()
 }
 
 // RecordDisconnection 记录断开连接
 func (s *Statistics) RecordDisconnection() {
-	s.mutex.Lock()
-	defer s.mutex.Unlock()
-
-	if s.ActiveConnections > 0 {
-		s.ActiveConnections--
+	for {
+		cur := s.activeConnections.Load()
+		if cur <= 0 || s.activeConnections.CompareAndSwap(cur, cur-1) {
+			break
+		}
 	}
-	s.LastActivity = time.Now()
+	s.touch()
 }
 
 // GetCurrentStats 获取当前统计信息
 func (s *Statistics) GetCurrentStats() StatSnapshot {
-	s.mutex.RLock()
-	defer s.mutex.RUnlock()
-
-	now := time.Now()
-	duration := now.Sub(s.LastResetTime).Seconds()
-
-	var sendRate, receiveRate float64
-	if duration > 0 {
-		sendRate = float64(s.BytesSent-s.LastBytesSent) / duration
-		receiveRate = float64(s.BytesReceived-s.LastBytesReceived) / duration
-	}
-
 	return StatSnapshot{
-		Timestamp:     now,
-		BytesSent:     s.BytesSent,
-		BytesReceived: s.BytesReceived,
-		SendRate:      sendRate,
-		ReceiveRate:   receiveRate,
-		ActiveConns:   s.ActiveConnections,
+		Timestamp:     time.Now(),
+		BytesSent:     s.bytesSent.Load(),
+		BytesReceived: s.bytesReceived.Load(),
+		SendRate:      math.Float64frombits(s.sendRate.Load()),
+		ReceiveRate:   math.Float64frombits(s.receiveRate.Load()),
+		ActiveConns:   s.activeConnections.Load(),
 	}
 }
 
-// GetTotalStats 获取总体统计信息
-func (s *Statistics) GetTotalStats() (int64, int64, int64, int64, int64, int64, int64, time.Duration) {
-	s.mutex.RLock()
-	defer s.mutex.RUnlock()
-
-	duration := time.Since(s.StartTime)
-	return s.BytesSent, s.BytesReceived, s.PacketsSent, s.PacketsReceived,
-		s.TotalConnections, s.ActiveConnections, s.MaxConnections, duration
-}
-
-// GetRates 获取当前传输速率
-func (s *Statistics) GetRates() (float64, float64) {
-	s.mutex.RLock()
-	defer s.mutex.RUnlock()
-
-	now := time.Now()
-	duration := now.Sub(s.LastResetTime).Seconds()
-
-	if duration <= 0 {
-		return 0, 0
-	}
-
-	sendRate := float64(s.BytesSent-s.LastBytesSent) / duration
-	receiveRate := float64(s.BytesReceived-s.LastBytesReceived) / duration
-
-	return sendRate, receiveRate
-}
-
-// TakeSnapshot 创建统计快照并添加到历史记录
-func (s *Statistics) TakeSnapshot() StatSnapshot {
-	s.mutex.Lock()
-	defer s.mutex.Unlock()
-
-	snapshot := s.getCurrentStatsUnsafe()
-
-	// 添加到历史记录
-	s.History = append(s.History, snapshot)
-
-	// 保持最多10个历史记录
-	if len(s.History) > 10 {
-		s.History = s.History[1:]
-	}
-
-	// 重置速率计算基点
-	s.LastResetTime = snapshot.Timestamp
-	s.LastBytesSent = s.BytesSent
-	s.LastBytesReceived = s.BytesReceived
-
-	return snapshot
-}
-
-// getCurrentStatsUnsafe 获取当前统计信息（不加锁）
-func (s *Statistics) getCurrentStatsUnsafe() StatSnapshot {
-	now := time.Now()
-	duration := now.Sub(s.LastResetTime).Seconds()
-
-	var sendRate, receiveRate float64
-	if duration > 0 {
-		sendRate = float64(s.BytesSent-s.LastBytesSent) / duration
-		receiveRate = float64(s.BytesReceived-s.LastBytesReceived) / duration
-	}
-
-	return StatSnapshot{
-		Timestamp:     now,
-		BytesSent:     s.BytesSent,
-		BytesReceived: s.BytesReceived,
-		SendRate:      sendRate,
-		ReceiveRate:   receiveRate,
-		ActiveConns:   s.ActiveConnections,
+// GetTotals 获取总体统计信息
+func (s *Statistics) GetTotals() TotalStats {
+	return TotalStats{
+		BytesSent:         s.bytesSent.Load(),
+		BytesReceived:     s.bytesReceived.Load(),
+		PacketsSent:       s.packetsSent.Load(),
+		PacketsReceived:   s.packetsReceived.Load(),
+		TotalConnections:  s.totalConnections.Load(),
+		ActiveConnections: s.activeConnections.Load(),
+		MaxConnections:    s.maxConnections.Load(),
+		Uptime:            s.GetUptime(),
 	}
 }
 
-// GetHistory 获取历史记录
-func (s *Statistics) GetHistory() []StatSnapshot {
-	s.mutex.RLock()
-	defer s.mutex.RUnlock()
-
-	// 返回副本
-	history := make([]StatSnapshot, len(s.History))
-	copy(history, s.History)
-	return history
-}
-
-// Reset 重置统计信息
+// Reset 重置流量与累计连接统计。当前活动连接数反映真实状态，不清零。
 func (s *Statistics) Reset() {
-	s.mutex.Lock()
-	defer s.mutex.Unlock()
+	s.sampleMu.Lock()
+	defer s.sampleMu.Unlock()
 
 	now := time.Now()
-	s.BytesSent = 0
-	s.BytesReceived = 0
-	s.PacketsSent = 0
-	s.PacketsReceived = 0
-	s.TotalConnections = 0
-	s.ActiveConnections = 0
-	s.MaxConnections = 0
-	s.StartTime = now
-	s.LastActivity = now
-	s.LastResetTime = now
-	s.LastBytesSent = 0
-	s.LastBytesReceived = 0
-	s.History = make([]StatSnapshot, 0, 10)
+	s.bytesSent.Store(0)
+	s.bytesReceived.Store(0)
+	s.packetsSent.Store(0)
+	s.packetsReceived.Store(0)
+	s.totalConnections.Store(s.activeConnections.Load())
+	s.maxConnections.Store(s.activeConnections.Load())
+	s.sendRate.Store(0)
+	s.receiveRate.Store(0)
+	s.startTime.Store(now.UnixNano())
+	s.lastActivity.Store(now.UnixNano())
+	s.lastSampleTime, s.lastBytesSent, s.lastBytesReceived = now, 0, 0
 }
 
-// GetUptime 获取运行时间
+// GetUptime 获取统计时长（自启动或上次重置）
 func (s *Statistics) GetUptime() time.Duration {
-	s.mutex.RLock()
-	defer s.mutex.RUnlock()
-
-	return time.Since(s.StartTime)
+	return time.Since(time.Unix(0, s.startTime.Load()))
 }
 
 // GetLastActivity 获取最后活动时间
 func (s *Statistics) GetLastActivity() time.Time {
-	s.mutex.RLock()
-	defer s.mutex.RUnlock()
-
-	return s.LastActivity
+	return time.Unix(0, s.lastActivity.Load())
 }
 
 // FormatBytes 格式化字节数显示

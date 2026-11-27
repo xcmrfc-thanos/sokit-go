@@ -19,6 +19,7 @@ type TransferRecord struct {
 	TargetHost string    `gorm:"size:255;not null" json:"target_host"`
 	TargetPort string    `gorm:"size:10;not null" json:"target_port"`
 	Protocol   string    `gorm:"size:10;not null" json:"protocol"`
+	AutoStart  bool      `gorm:"not null;default:false" json:"auto_start"`
 	CreatedAt  time.Time `json:"created_at"`
 	UpdatedAt  time.Time `json:"updated_at"`
 }
@@ -51,15 +52,15 @@ func GetDatabase() *Database {
 	return globalDB
 }
 
-// init 初始化数据库（sokit.db 与 config.ini、网页等均在当前运行目录下）
+// init 初始化数据库（sokit.db 位于数据目录，见 DataDir）
 func (d *Database) init() {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
 
 	var err error
 
-	// 创建数据库连接，使用当前工作目录下的 sokit.db
-	d.db, err = gorm.Open(sqlite.Open("sokit.db"), &gorm.Config{
+	// 创建数据库连接
+	d.db, err = gorm.Open(sqlite.Open(DataPath("sokit.db")), &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Silent), // 关闭GORM日志输出
 	})
 	if err != nil {

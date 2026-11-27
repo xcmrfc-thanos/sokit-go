@@ -3,320 +3,338 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Sokit - TCP/UDP 网络通信工具</title>
-    <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
-    <link rel="stylesheet" href="/static/css/style.css">
-    <!--[if lt IE 9]>
-    <script src="/static/js/html5shiv.min.js"></script>
-    <script src="/static/js/respond.min.js"></script>
-    <![endif]-->
+    <meta name="description" content="Sokit：TCP/UDP 调试与端口转发工具">
+    <title>Sokit - TCP/UDP 网络调试工具</title>
+    <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v={{.V}}">
+    <link rel="stylesheet" href="/static/css/style.css?v={{.V}}">
+    <script>
+        // 首屏前应用主题，避免闪烁
+        (function () {
+            try {
+                var t = localStorage.getItem('sokit.theme');
+                if (!t) t = window.matchMedia && matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+                document.documentElement.setAttribute('data-theme', t);
+            } catch (e) {}
+        })();
+    </script>
 </head>
 <body>
-    <div class="container">
-        <header>
-            <h1>Sokit - TCP/UDP 网络通信工具</h1>
-            <div class="connection-status-wrap">
-                <span id="connection-status" class="connection-status">未连接</span>
-                <button id="theme-toggle" class="theme-toggle">浅色主题</button>
-            </div>
-        </header>
+<div id="offline-banner" class="offline-banner" role="status" hidden>与后端的连接已断开，正在重连…</div>
 
-        <nav class="tab-nav">
-            <button class="tab-btn active" data-tab="transfer"><span>转发器</span></button>
-            <button class="tab-btn" data-tab="client"><span>客户端</span></button>
-            <button class="tab-btn" data-tab="server"><span>服务器</span></button>
-            <button class="tab-btn" data-tab="tools"><span>工具</span></button>
-            <button class="tab-btn" data-tab="notepad"><span>记事本</span></button>
-        </nav>
+<div class="app">
+    <header class="app-header">
+        <div class="brand">
+            <img src="/static/favicon.svg?v={{.V}}" alt="" width="28" height="28">
+            <h1>Sokit <small>TCP/UDP 网络调试工具</small></h1>
+        </div>
+        <div class="header-actions">
+            <span id="ws-status" class="pill pill-off" role="status" aria-live="polite">未连接后端</span>
+            <button type="button" id="theme-toggle" class="btn btn-ghost btn-sm" aria-label="切换主题">切换主题</button>
+        </div>
+    </header>
 
-        <div class="tab-content">
-            <!-- 客户端标签页 -->
-            <div id="client" class="tab-panel">
-                <div class="panel-grid">
-                    <div class="panel">
-                        <h3>连接设置</h3>
-                        <div class="form-group">
-                            <label for="client-host">主机地址:</label>
-                            <input type="text" id="client-host" placeholder="127.0.0.1" value="127.0.0.1">
-                        </div>
-                        <div class="form-group">
-                            <label for="client-port">端口:</label>
-                            <input type="text" id="client-port" placeholder="8080" value="8080">
-                        </div>
-                        <div class="form-group">
-                            <label for="client-protocol">协议:</label>
-                            <select id="client-protocol">
-                                <option value="TCP">TCP</option>
-                                <option value="UDP">UDP</option>
-                            </select>
-                        </div>
-                        <div class="button-group">
-                            <button id="client-connect" class="btn btn-primary">连接</button>
-                            <button id="client-disconnect" class="btn btn-secondary" disabled>断开</button>
-                        </div>
-                        <div class="status-info">
-                            <p id="client-status">状态: 未连接</p>
-                        </div>
-                    </div>
+    <nav class="tabs" role="tablist" aria-label="功能">
+        <button type="button" class="tab" role="tab" id="tab-transfer" data-tab="transfer" aria-controls="panel-transfer">端口转发</button>
+        <button type="button" class="tab" role="tab" id="tab-client" data-tab="client" aria-controls="panel-client">客户端</button>
+        <button type="button" class="tab" role="tab" id="tab-server" data-tab="server" aria-controls="panel-server">服务端</button>
+        <button type="button" class="tab" role="tab" id="tab-ports" data-tab="ports" aria-controls="panel-ports" hidden>端口检测</button>
+        <button type="button" class="tab" role="tab" id="tab-tools" data-tab="tools" aria-controls="panel-tools">工具</button>
+        <button type="button" class="tab" role="tab" id="tab-notepad" data-tab="notepad" aria-controls="panel-notepad">记事本</button>
+    </nav>
 
-                    <div class="panel">
-                        <h3>数据发送</h3>
-                        <div class="form-group">
-                            <label for="client-send-data">发送数据:</label>
-                            <textarea id="client-send-data" placeholder="输入要发送的数据..."></textarea>
-                        </div>
-                        <button id="client-send" class="btn btn-primary">发送</button>
-                    </div>
-
-                    <div class="panel">
-                        <h3>数据接收</h3>
-                        <div class="data-display">
-                            <textarea id="client-receive-data" readonly></textarea>
-                        </div>
-                        <button id="client-clear" class="btn btn-secondary">清空</button>
-                    </div>
-                </div>
+    <main>
+        <!-- ================= 端口转发 ================= -->
+        <section id="panel-transfer" class="tab-panel" role="tabpanel" aria-labelledby="tab-transfer" hidden>
+            <div class="stat-row">
+                <div class="stat"><span class="stat-label">转发总数</span><span class="stat-value" id="tr-total">0</span></div>
+                <div class="stat"><span class="stat-label">运行中</span><span class="stat-value" id="tr-running">0</span></div>
+                <div class="stat"><span class="stat-label">活动连接</span><span class="stat-value" id="tr-conns">0</span></div>
+                <div class="stat"><span class="stat-label">累计流量</span><span class="stat-value" id="tr-bytes">0 B</span></div>
+                <div class="stat"><span class="stat-label">当前速率</span><span class="stat-value" id="tr-rate">0 B/s</span></div>
             </div>
 
-            <!-- 服务器标签页 -->
-            <div id="server" class="tab-panel">
-                <div class="panel-grid">
-                    <div class="panel">
-                        <h3>服务器设置</h3>
-                        <div class="form-group">
-                            <label for="server-port">监听端口:</label>
-                            <input type="text" id="server-port" placeholder="8088" value="8088">
+            <div class="grid-transfer">
+                <form id="transfer-form" class="card" novalidate>
+                    <h2 class="card-title" id="transfer-form-title">新建转发</h2>
+                    <input type="hidden" id="tf-id">
+                    <div class="field">
+                        <label for="tf-name">名称</label>
+                        <input type="text" id="tf-name" placeholder="可选，默认按地址生成" autocomplete="off">
+                    </div>
+                    <div class="field">
+                        <label for="tf-protocol">协议</label>
+                        <select id="tf-protocol">
+                            <option value="TCP">TCP</option>
+                            <option value="UDP">UDP</option>
+                        </select>
+                    </div>
+                    <div class="field-row">
+                        <div class="field grow">
+                            <label for="tf-local-host">本地监听地址</label>
+                            <input type="text" id="tf-local-host" list="local-ips" value="0.0.0.0" autocomplete="off" spellcheck="false">
                         </div>
-                        <div class="form-group">
-                            <label for="server-protocol">协议:</label>
-                            <select id="server-protocol">
-                                <option value="TCP">TCP</option>
-                                <option value="UDP">UDP</option>
-                            </select>
-                        </div>
-                        <div class="button-group">
-                            <button id="server-start" class="btn btn-primary">启动服务器</button>
-                            <button id="server-stop" class="btn btn-secondary" disabled>停止服务器</button>
-                        </div>
-                        <div class="status-info">
-                            <p id="server-status">状态: 未启动</p>
+                        <div class="field port">
+                            <label for="tf-local-port">端口</label>
+                            <input type="text" id="tf-local-port" inputmode="numeric" placeholder="8080" autocomplete="off">
                         </div>
                     </div>
+                    <div class="field-row">
+                        <div class="field grow">
+                            <label for="tf-target-host">目标地址</label>
+                            <input type="text" id="tf-target-host" placeholder="127.0.0.1" autocomplete="off" spellcheck="false">
+                        </div>
+                        <div class="field port">
+                            <label for="tf-target-port">端口</label>
+                            <input type="text" id="tf-target-port" inputmode="numeric" placeholder="80" autocomplete="off">
+                        </div>
+                    </div>
+                    <label class="check"><input type="checkbox" id="tf-autostart"> 程序启动时自动运行</label>
+                    <p class="hint">0.0.0.0 表示监听所有网卡；仅本机访问可用 127.0.0.1。</p>
+                    <div class="actions">
+                        <button type="submit" id="tf-submit" class="btn btn-primary">创建转发</button>
+                        <button type="button" id="tf-cancel" class="btn btn-secondary" hidden>取消编辑</button>
+                    </div>
+                </form>
 
-                    <div class="panel">
-                        <h3>连接管理</h3>
-                        <div class="connections-list">
-                            <div id="connections-container">
-                                <p>暂无客户端连接</p>
-                            </div>
+                <div class="card">
+                    <div class="card-head">
+                        <h2 class="card-title">转发列表</h2>
+                        <div class="actions">
+                            <button type="button" id="tr-start-all" class="btn btn-secondary btn-sm">全部启动</button>
+                            <button type="button" id="tr-stop-all" class="btn btn-secondary btn-sm">全部停止</button>
                         </div>
-                        <button id="server-disconnect-selected" class="btn btn-secondary">断开选中</button>
                     </div>
-
-                    <div class="panel">
-                        <h3>数据发送</h3>
-                        <div class="form-group">
-                            <label for="server-send-data">发送数据:</label>
-                            <textarea id="server-send-data" placeholder="输入要发送的数据..."></textarea>
-                        </div>
-                        <button id="server-send" class="btn btn-primary">发送到所有客户端</button>
-                    </div>
-
-                    <div class="panel">
-                        <h3>数据接收</h3>
-                        <div class="data-display">
-                            <textarea id="server-receive-data" readonly></textarea>
-                        </div>
-                        <button id="server-clear" class="btn btn-secondary">清空</button>
-                    </div>
+                    <div id="transfer-list" class="transfer-list" aria-live="polite"></div>
+                    <div id="transfer-empty" class="empty">还没有转发。在左侧填写本地端口和目标地址即可创建。</div>
                 </div>
             </div>
+        </section>
 
-            <!-- 数据传输标签页 -->
-            <div id="transfer" class="tab-panel active">
-                <div class="panel-grid">
-                    <!-- 创建新转发 -->
-                    <div class="panel">
-                        <h3>创建新转发</h3>
-                        <div class="form-group">
-                            <label for="new-transfer-name">转发名称:</label>
-                            <input type="text" id="new-transfer-name" placeholder="例如：Web服务转发" value="">
-                        </div>
-                        <div class="form-group">
-                            <label for="new-local-host">本地监听IP:</label>
-                            <div class="ip-selector">
-                                <select id="new-local-host-select">
-                                    <option value="">选择IP地址...</option>
-                                    <option value="127.0.0.1">127.0.0.1 (本地回环)</option>
-                                </select>
-                                <span>或直接输入:</span>
-                                <input type="text" id="new-local-host" placeholder="127.0.0.1" value="127.0.0.1">
-                            </div>
-                        </div>
-                        <div class="form-group">
-                            <label for="new-local-port">本地监听端口:</label>
-                            <input type="text" id="new-local-port" placeholder="8080" value="8080">
-                        </div>
-                        <div class="form-group">
-                            <label for="new-target-host">目标主机:</label>
-                            <input type="text" id="new-target-host" placeholder="127.0.0.1" value="127.0.0.1">
-                        </div>
-                        <div class="form-group">
-                            <label for="new-target-port">目标端口:</label>
-                            <input type="text" id="new-target-port" placeholder="8081" value="8081">
-                        </div>
-                        <div class="form-group">
-                            <label for="new-transfer-protocol">协议:</label>
-                            <select id="new-transfer-protocol">
-                                <option value="TCP">TCP</option>
-                                <option value="UDP">UDP</option>
-                            </select>
-                        </div>
-                        <button id="create-transfer" class="btn btn-primary">创建转发</button>
-                    </div>
+        <!-- ================= 客户端 ================= -->
+        <section id="panel-client" class="tab-panel" role="tabpanel" aria-labelledby="tab-client" hidden>
+            <form id="client-form" class="toolbar card" novalidate>
+                <div class="field">
+                    <label for="client-protocol">协议</label>
+                    <select id="client-protocol">
+                        <option value="TCP">TCP</option>
+                        <option value="UDP">UDP</option>
+                    </select>
+                </div>
+                <div class="field grow">
+                    <label for="client-host">服务器地址</label>
+                    <input type="text" id="client-host" value="127.0.0.1" autocomplete="off" spellcheck="false">
+                </div>
+                <div class="field port">
+                    <label for="client-port">端口</label>
+                    <input type="text" id="client-port" value="9000" inputmode="numeric" autocomplete="off">
+                </div>
+                <button type="submit" id="client-toggle" class="btn btn-primary">连接</button>
+                <span id="client-status" class="pill pill-off" role="status" aria-live="polite">未连接</span>
+            </form>
 
-                    <!-- 转发列表 -->
-                    <div class="panel">
-                        <h3>转发列表</h3>
-                        <div id="transfer-list-container">
-                            <div class="transfer-list">
-                                <div class="empty-state">
-                                    <p>暂无转发服务</p>
-                                    <p>请在左侧创建新的转发服务</p>
-                                </div>
-                            </div>
-                        </div>
-                        <div class="button-group">
-                            <button id="refresh-transfers" class="btn btn-secondary">刷新列表</button>
-                            <button id="stop-all-transfers" class="btn btn-secondary">停止所有</button>
-                        </div>
+            <div class="io-area" data-io="client"></div>
+        </section>
+
+        <!-- ================= 服务端 ================= -->
+        <section id="panel-server" class="tab-panel" role="tabpanel" aria-labelledby="tab-server" hidden>
+            <form id="server-form" class="toolbar card" novalidate>
+                <div class="field">
+                    <label for="server-protocol">协议</label>
+                    <select id="server-protocol">
+                        <option value="TCP">TCP</option>
+                        <option value="UDP">UDP</option>
+                    </select>
+                </div>
+                <div class="field port">
+                    <label for="server-port">监听端口</label>
+                    <input type="text" id="server-port" value="9000" inputmode="numeric" autocomplete="off">
+                </div>
+                <button type="submit" id="server-toggle" class="btn btn-primary">启动</button>
+                <span id="server-status" class="pill pill-off" role="status" aria-live="polite">未启动</span>
+            </form>
+
+            <div class="grid-server">
+                <div class="io-area" data-io="server"></div>
+                <aside class="card conn-card" aria-labelledby="conn-title">
+                    <div class="card-head">
+                        <h2 class="card-title" id="conn-title">连接 <span id="conn-count" class="badge">0</span></h2>
                     </div>
+                    <div id="conn-list" class="conn-list" role="radiogroup" aria-label="发送目标"></div>
+                    <p class="hint">选择发送目标；UDP 对端 2 分钟无数据自动移除。</p>
+                </aside>
+            </div>
+        </section>
+
+        <!-- ================= 端口检测 ================= -->
+        <section id="panel-ports" class="tab-panel" role="tabpanel" aria-labelledby="tab-ports" hidden>
+            <form id="ports-form" class="toolbar card" novalidate>
+                <div class="field grow">
+                    <label for="ports-search">端口或进程名</label>
+                    <input type="text" id="ports-search" placeholder="输入端口号回车查看详情；输入进程名过滤列表" autocomplete="off" spellcheck="false">
+                </div>
+                <div class="field">
+                    <label for="ports-proto">协议</label>
+                    <select id="ports-proto">
+                        <option value="">全部</option>
+                        <option value="TCP">TCP</option>
+                        <option value="UDP">UDP</option>
+                    </select>
+                </div>
+                <button type="submit" id="ports-query" class="btn btn-primary">查询</button>
+                <button type="button" id="ports-refresh" class="btn btn-secondary">刷新</button>
+                <label class="check"><input type="checkbox" id="ports-auto"> 每 5 秒刷新</label>
+                <span id="ports-meta" class="muted"></span>
+            </form>
+
+            <div class="grid-ports">
+                <div class="card">
+                    <div class="table-wrap">
+                        <table class="ports-table">
+                            <thead>
+                            <tr><th>协议</th><th>端口</th><th>监听地址</th><th>PID</th><th>进程</th><th>用户</th></tr>
+                            </thead>
+                            <tbody id="ports-body"></tbody>
+                        </table>
+                    </div>
+                    <div id="ports-empty" class="empty">正在扫描…</div>
+                    <p id="ports-notes" class="hint"></p>
+                </div>
+                <aside id="ports-detail" class="card ports-detail" aria-live="polite">
+                    <div class="empty">点击列表中的一行，或在上方输入端口号查看占用详情</div>
+                </aside>
+            </div>
+        </section>
+
+        <!-- ================= 工具 ================= -->
+        <section id="panel-tools" class="tab-panel" role="tabpanel" aria-labelledby="tab-tools" hidden>
+            <div class="grid-2">
+                <div class="card">
+                    <h2 class="card-title">数据格式转换</h2>
+                    <div class="field">
+                        <label for="convert-input">输入</label>
+                        <textarea id="convert-input" rows="6" spellcheck="false" placeholder="文本，或十六进制如 48 65 6C 6C 6F&#10;混合格式：方括号内为十六进制字节，如 Hello[0D 0A]"></textarea>
+                    </div>
+                    <div class="actions">
+                        <button type="button" id="convert-to-hex" class="btn btn-primary btn-sm">文本 → HEX</button>
+                        <button type="button" id="convert-to-text" class="btn btn-primary btn-sm">HEX → 文本</button>
+                        <button type="button" id="convert-swap" class="btn btn-secondary btn-sm" title="把结果放回输入框">⇅ 结果作为输入</button>
+                        <button type="button" id="convert-clear" class="btn btn-ghost btn-sm">清空</button>
+                    </div>
+                    <div class="field">
+                        <label for="convert-output">结果</label>
+                        <textarea id="convert-output" rows="6" readonly spellcheck="false"></textarea>
+                    </div>
+                    <p class="hint">文本按 UTF-8 编码；HEX 转文本时不可打印字节显示为 [XX]，可原样转回。</p>
                 </div>
 
-                <!-- 转发详情 -->
-                <div class="panel full-width">
-                    <h3>转发统计</h3>
-                    <div class="stats-section stats-section-inline">
-                        <div class="stats-display">
-                            <div class="stat-item">
-                                <label>总转发数</label>
-                                <span id="total-transfers">0</span>
-                            </div>
-                            <div class="stat-item">
-                                <label>运行中</label>
-                                <span id="running-transfers">0</span>
-                            </div>
-                            <div class="stat-item">
-                                <label>总连接数</label>
-                                <span id="total-connections">0</span>
-                            </div>
-                            <div class="stat-item">
-                                <label>传输字节</label>
-                                <span id="total-bytes">0 B</span>
-                            </div>
+                <div class="card">
+                    <div class="card-head">
+                        <h2 class="card-title">网络统计</h2>
+                        <div class="actions">
+                            <button type="button" id="stats-reset" class="btn btn-secondary btn-sm">重置</button>
                         </div>
                     </div>
+                    <div class="stat-grid">
+                        <div class="stat"><span class="stat-label">发送</span><span class="stat-value" id="st-sent">0 B</span></div>
+                        <div class="stat"><span class="stat-label">接收</span><span class="stat-value" id="st-recv">0 B</span></div>
+                        <div class="stat"><span class="stat-label">发送速率</span><span class="stat-value" id="st-send-rate">0 B/s</span></div>
+                        <div class="stat"><span class="stat-label">接收速率</span><span class="stat-value" id="st-recv-rate">0 B/s</span></div>
+                        <div class="stat"><span class="stat-label">发送包数</span><span class="stat-value" id="st-psent">0</span></div>
+                        <div class="stat"><span class="stat-label">接收包数</span><span class="stat-value" id="st-precv">0</span></div>
+                        <div class="stat"><span class="stat-label">活动连接</span><span class="stat-value" id="st-active">0</span></div>
+                        <div class="stat"><span class="stat-label">累计连接</span><span class="stat-value" id="st-total">0</span></div>
+                        <div class="stat"><span class="stat-label">峰值连接</span><span class="stat-value" id="st-max">0</span></div>
+                        <div class="stat"><span class="stat-label">统计时长</span><span class="stat-value" id="st-uptime">0s</span></div>
+                    </div>
+                    <p class="hint">包含客户端、服务端与端口转发的全部流量，自动刷新。</p>
+
+                    <h2 class="card-title sub">本机 IP</h2>
+                    <ul id="local-ip-list" class="ip-list"></ul>
                 </div>
             </div>
+        </section>
 
-            <!-- 工具标签页 -->
-            <div id="tools" class="tab-panel">
-                <div class="panel-grid">
-                    <div class="panel">
-                        <h3>数据格式转换</h3>
-                        <div class="converter-section">
-                            <div class="form-group">
-                                <label for="convert-input">输入数据:</label>
-                                <textarea id="convert-input" placeholder="输入要转换的数据...&#10;支持格式：&#10;- 普通文本&#10;- 十六进制: 48 65 6C 6C 6F&#10;- 混合格式: Hello[20 57 6F 72 6C 64]"></textarea>
-                            </div>
-                            <div class="button-group">
-                                <button id="convert-ascii-to-hex" class="btn btn-primary">ASCII → HEX</button>
-                                <button id="convert-hex-to-ascii" class="btn btn-primary">HEX → ASCII</button>
-                                <button id="convert-clear" class="btn btn-secondary">清空</button>
-                            </div>
-                            <div class="form-group">
-                                <label for="convert-output">输出结果:</label>
-                                <textarea id="convert-output" readonly></textarea>
-                            </div>
-                        </div>
+        <!-- ================= 记事本 ================= -->
+        <section id="panel-notepad" class="tab-panel" role="tabpanel" aria-labelledby="tab-notepad" hidden>
+            <div class="card notepad">
+                <div class="card-head">
+                    <div class="actions">
+                        <button type="button" id="notepad-new" class="btn btn-secondary btn-sm">新建</button>
+                        <button type="button" id="notepad-open" class="btn btn-secondary btn-sm">打开</button>
+                        <button type="button" id="notepad-save" class="btn btn-secondary btn-sm">保存 <kbd>Ctrl+S</kbd></button>
                     </div>
-
-                    <div class="panel">
-                        <h3>网络统计</h3>
-                        <div class="stats-section">
-                            <div class="stats-display">
-                                <div class="stat-item">
-                                    <label>发送字节</label>
-                                    <span id="stat-bytes-sent">0 B</span>
-                                </div>
-                                <div class="stat-item">
-                                    <label>接收字节</label>
-                                    <span id="stat-bytes-received">0 B</span>
-                                </div>
-                                <div class="stat-item">
-                                    <label>发送速率</label>
-                                    <span id="stat-send-rate">0 B/s</span>
-                                </div>
-                                <div class="stat-item">
-                                    <label>接收速率</label>
-                                    <span id="stat-receive-rate">0 B/s</span>
-                                </div>
-                                <div class="stat-item">
-                                    <label>活动连接</label>
-                                    <span id="stat-active-connections">0</span>
-                                </div>
-                                <div class="stat-item">
-                                    <label>总连接数</label>
-                                    <span id="stat-total-connections">0</span>
-                                </div>
-                                <div class="stat-item">
-                                    <label>运行时间</label>
-                                    <span id="stat-uptime">0s</span>
-                                </div>
-                            </div>
-                            <div class="button-group">
-                                <button id="stats-refresh" class="btn btn-primary">刷新统计</button>
-                                <button id="stats-reset" class="btn btn-secondary">重置统计</button>
-                            </div>
-                        </div>
-                    </div>
+                    <div class="muted"><span id="notepad-filename">未命名</span> · <span id="notepad-stats">0 字符 · 0 行</span></div>
                 </div>
+                <label for="notepad-content" class="sr-only">记事本内容</label>
+                <textarea id="notepad-content" spellcheck="false" placeholder="记录测试报文、地址等，内容会自动保存在浏览器本地"></textarea>
             </div>
+        </section>
+    </main>
 
-            <!-- 记事本标签页 -->
-            <div id="notepad" class="tab-panel">
-                <div class="panel full-width">
-                    <div class="notepad-toolbar">
-                        <button id="notepad-new" class="btn btn-secondary">新建</button>
-                        <button id="notepad-open" class="btn btn-secondary">打开</button>
-                        <button id="notepad-save" class="btn btn-secondary">保存</button>
-                        <button id="notepad-clear" class="btn btn-secondary">清空</button>
-                        <span class="file-info">
-                            <span id="notepad-filename">未命名</span>
-                            <span id="notepad-stats">字符数: 0 | 行数: 0</span>
-                        </span>
-                    </div>
-                    <div class="notepad-editor">
-                        <textarea id="notepad-content" placeholder="在这里输入文本内容..."></textarea>
-                    </div>
+    <details id="log-panel" class="log-panel" open>
+        <summary>
+            <span>系统日志 <span id="log-count" class="badge">0</span></span>
+            <button type="button" id="log-clear" class="btn btn-ghost btn-sm">清空</button>
+        </summary>
+        <div id="log-list" class="log-list" role="log" aria-live="polite"></div>
+    </details>
+</div>
+
+<datalist id="local-ips">
+    <option value="0.0.0.0">所有网卡</option>
+    <option value="127.0.0.1">本机回环</option>
+</datalist>
+
+<div id="toasts" class="toasts" aria-live="polite"></div>
+
+<!-- 数据收发区模板：客户端与服务端共用 -->
+<template id="io-template">
+    <div class="card data-card">
+        <div class="card-head">
+            <h2 class="card-title">数据</h2>
+            <div class="data-tools">
+                <span class="muted counters" data-ref="counters">收 0 B · 发 0 B</span>
+                <div class="seg" role="group" aria-label="显示格式">
+                    <button type="button" class="seg-btn active" data-view="text">文本</button>
+                    <button type="button" class="seg-btn" data-view="hex">HEX</button>
                 </div>
+                <label class="check"><input type="checkbox" data-ref="ts" checked> 时间</label>
+                <label class="check"><input type="checkbox" data-ref="follow" checked> 自动滚动</label>
+                <button type="button" class="btn btn-ghost btn-sm" data-act="copy">复制</button>
+                <button type="button" class="btn btn-ghost btn-sm" data-act="save">保存</button>
+                <button type="button" class="btn btn-ghost btn-sm" data-act="clear">清空</button>
             </div>
         </div>
-
-        <!-- 日志面板 -->
-        <div class="log-panel">
-            <h3>
-                系统日志
-                <button id="log-clear" class="btn btn-secondary">清空日志</button>
-            </h3>
-            <div class="log-content">
-                <div id="log-container"></div>
-            </div>
+        <div class="data-view show-ts" data-ref="view" role="log" aria-label="收发数据" tabindex="0">
+            <div class="empty" data-ref="empty">暂无数据</div>
         </div>
     </div>
+    <div class="card send-card">
+        <label class="sr-only" data-ref="input-label">发送内容</label>
+        <textarea data-ref="input" rows="3" spellcheck="false" placeholder="输入要发送的内容，Ctrl+Enter 发送"></textarea>
+        <div class="send-bar">
+            <div class="seg" role="group" aria-label="发送格式">
+                <button type="button" class="seg-btn active" data-mode="text">文本</button>
+                <button type="button" class="seg-btn" data-mode="hex">HEX</button>
+            </div>
+            <label class="inline" data-ref="eol-wrap">换行
+                <select data-ref="eol">
+                    <option value="none">无</option>
+                    <option value="lf" selected>LF \n</option>
+                    <option value="crlf">CRLF \r\n</option>
+                    <option value="cr">CR \r</option>
+                </select>
+            </label>
+            <label class="check"><input type="checkbox" data-ref="loop"> 循环</label>
+            <label class="inline">间隔
+                <input type="text" data-ref="interval" value="1000" inputmode="numeric" class="input-xs" aria-label="循环间隔（毫秒）"> ms
+            </label>
+            <span class="muted" data-ref="target"></span>
+            <button type="button" class="btn btn-primary" data-act="send">发送</button>
+        </div>
+    </div>
+</template>
 
-    <!-- 兼容IE的WebSocket -->
-    <script src="/static/js/websocket-fallback.js"></script>
-    <script src="/static/js/app.js"></script>
+<script src="/static/js/app.js?v={{.V}}"></script>
 </body>
-</html> 
+</html>

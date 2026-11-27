@@ -42,7 +42,11 @@ func (c *Client) Connect(host, port, protocol string) error {
 	}
 
 	c.mutex.Lock()
-	if c.isConnected || c.connecting {
+	if c.connecting {
+		c.mutex.Unlock()
+		return fmt.Errorf("正在连接中，请稍候")
+	}
+	if c.isConnected {
 		c.mutex.Unlock()
 		return fmt.Errorf("已经连接到服务器")
 	}
@@ -113,14 +117,12 @@ func (c *Client) Send(data []byte) error {
 		return fmt.Errorf("未连接到服务器")
 	}
 
-	_, err := conn.Write(data)
-	if err != nil {
-		if c.OnError != nil {
-			c.OnError(err)
-		}
+	if _, ok := conn.(*net.UDPConn); !ok {
+		_ = conn.SetWriteDeadline(time.Now().Add(sendTimeout))
+	}
+	if _, err := conn.Write(data); err != nil {
 		return fmt.Errorf("发送数据失败: %v", err)
 	}
-
 	return nil
 }
 
@@ -178,6 +180,23 @@ func (c *Client) receiveData(conn net.Conn) {
 		}
 		return
 	}
+}
+
+// IsConnecting 是否正在拨号
+func (c *Client) IsConnecting() bool {
+	c.mutex.RLock()
+	defer c.mutex.RUnlock()
+	return c.connecting
+}
+
+// LocalAddr 返回本地地址（未连接时为空）
+func (c *Client) LocalAddr() string {
+	c.mutex.RLock()
+	defer c.mutex.RUnlock()
+	if c.conn == nil {
+		return ""
+	}
+	return c.conn.LocalAddr().String()
 }
 
 // IsConnected 检查是否已连接
