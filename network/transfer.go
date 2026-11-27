@@ -16,6 +16,7 @@ import (
 // Transfer 表示一个端口转发器
 type Transfer struct {
 	listener    net.Listener
+	udpConn     *net.UDPConn // UDP 模式的本地监听 socket，Stop 时必须关闭以释放端口
 	localAddr   string
 	targetAddr  string
 	protocol    string
@@ -63,7 +64,8 @@ func NewTransfer() *Transfer {
 	// 初始化缓冲区池
 	t.bufferPool = sync.Pool{
 		New: func() interface{} {
-			return make([]byte, transferConfig.BufferSize)
+			b := make([]byte, transferConfig.BufferSize)
+			return &b
 		},
 	}
 
@@ -110,8 +112,7 @@ func (t *Transfer) Start(localHost, localPort, targetHost, targetPort, protocol 
 
 	t.isRunning = true
 	t.startTime = time.Now()
-	t.bytesTransferred = 0
-	t.activeConnections = 0
+	atomic.StoreInt64(&t.bytesTransferred, 0)
 
 	utils.GetLogger().Info("转发启动成功: %s -> %s", t.localAddr, t.targetAddr)
 
@@ -135,45 +136,33 @@ func (t *Transfer) startTCPForward() error {
 	t.listener = listener
 	utils.GetLogger().Info("TCP监听器创建成功: %s", t.localAddr)
 
-	// 启动连接接受协程
-	go t.acceptConnections()
+	// 启动连接接受协程（listener 作为参数传入，避免与 Stop 置 nil 竞态）
+	go t.acceptConnections(t.ctx, listener)
 
 	return nil
 }
 
 // acceptConnections 接受客户端连接
-func (t *Transfer) acceptConnections() {
-	defer func() {
-		if t.listener != nil {
-			t.listener.Close()
-		}
-	}()
+func (t *Transfer) acceptConnections(ctx context.Context, listener net.Listener) {
+	defer listener.Close()
 
 	utils.GetLogger().Info("开始接受TCP连接: %s", t.localAddr)
 
 	for {
-		select {
-		case <-t.ctx.Done():
-			utils.GetLogger().Info("TCP接受协程被取消")
-			return
-		default:
-		}
-
-		t.mutex.RLock()
-		running := t.isRunning
-		t.mutex.RUnlock()
-		if !running {
-			utils.GetLogger().Info("转发已停止，退出接受协程")
-			break
-		}
-
-		conn, err := t.listener.Accept()
+		conn, err := listener.Accept()
 		if err != nil {
-			t.mutex.RLock()
-			running = t.isRunning
-			t.mutex.RUnlock()
-			if t.OnError != nil && running {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				utils.GetLogger().Info("转发已停止，退出接受协程")
+				return
+			}
+			if t.OnError != nil {
 				t.OnError(fmt.Errorf("接受连接失败: %v", err))
+			}
+			// 临时错误（如文件描述符耗尽）时稍作退避，避免空转刷屏
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(100 * time.Millisecond):
 			}
 			continue
 		}
@@ -192,32 +181,33 @@ func (t *Transfer) acceptConnections() {
 			continue
 		}
 
-		// 记录连接
+		// 记录连接；Stop 已执行（ctx 已取消）则直接关闭，避免漏关
 		t.connMutex.Lock()
+		if ctx.Err() != nil {
+			t.connMutex.Unlock()
+			atomic.AddInt64(&t.currentConnections, -1)
+			conn.Close()
+			return
+		}
 		t.connections[conn] = true
 		atomic.AddInt64(&t.activeConnections, 1)
 		t.connMutex.Unlock()
 
 		// 处理连接
-		go t.handleConnection(conn)
+		go t.handleConnection(ctx, conn)
 	}
 }
 
 // handleConnection 处理单个客户端连接
-func (t *Transfer) handleConnection(clientConn net.Conn) {
+func (t *Transfer) handleConnection(ctx context.Context, clientConn net.Conn) {
+	// 每个连接退出时精确减计数；不再读 t.isRunning，避免与 Stop 的锁顺序反转（t.mutex -> connMutex）
 	defer func() {
 		clientConn.Close()
 		t.connMutex.Lock()
 		delete(t.connections, clientConn)
-		// 检查转发是否已经停止，如果已停止则不再减少连接数（因为Stop方法已经重置为0）
-		t.mutex.RLock()
-		running := t.isRunning
-		t.mutex.RUnlock()
-		if running {
-			atomic.AddInt64(&t.activeConnections, -1)
-			atomic.AddInt64(&t.currentConnections, -1)
-		}
 		t.connMutex.Unlock()
+		atomic.AddInt64(&t.activeConnections, -1)
+		atomic.AddInt64(&t.currentConnections, -1)
 	}()
 
 	// 连接到目标服务器（失败时重试几次，避免临时 DNS/网络抖动直接断开）
@@ -231,18 +221,23 @@ func (t *Transfer) handleConnection(clientConn net.Conn) {
 	var targetConn net.Conn
 	var err error
 	for attempt := 0; attempt < dialRetries; attempt++ {
-		select {
-		case <-t.ctx.Done():
-			return
-		default:
-		}
-		targetConn, err = dialer.DialContext(t.ctx, "tcp", t.targetAddr)
+		targetConn, err = dialer.DialContext(ctx, "tcp", t.targetAddr)
 		if err == nil {
 			break
 		}
 		if attempt < dialRetries-1 {
-			time.Sleep(dialRetryInterval)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(dialRetryInterval):
+			}
 		}
+	}
+	if ctx.Err() != nil {
+		if targetConn != nil {
+			targetConn.Close()
+		}
+		return
 	}
 	if err != nil {
 		if t.OnError != nil {
@@ -256,19 +251,19 @@ func (t *Transfer) handleConnection(clientConn net.Conn) {
 	errChan := make(chan error, 2)
 
 	go func() {
-		err := t.forwardData(clientConn, targetConn, "client->target")
+		err := t.forwardData(ctx, clientConn, targetConn, "client->target")
 		errChan <- err
 	}()
 
 	go func() {
-		err := t.forwardData(targetConn, clientConn, "target->client")
+		err := t.forwardData(ctx, targetConn, clientConn, "target->client")
 		errChan <- err
 	}()
 
 	// 等待任一方向的连接关闭
 	select {
 	case <-errChan:
-	case <-t.ctx.Done():
+	case <-ctx.Done():
 	}
 }
 
@@ -286,22 +281,21 @@ func isClosedConnError(err error) bool {
 }
 
 // forwardData 转发数据
-func (t *Transfer) forwardData(src, dst net.Conn, direction string) error {
+func (t *Transfer) forwardData(ctx context.Context, src, dst net.Conn, direction string) error {
 	defer dst.Close()
 
 	// 从缓冲区池获取缓冲区
-	buffer := t.bufferPool.Get().([]byte)
-	defer t.bufferPool.Put(buffer)
+	bufPtr := t.bufferPool.Get().(*[]byte)
+	defer t.bufferPool.Put(bufPtr)
+	buffer := *bufPtr
 
 	transferConfig := t.config.GetTransferConfig()
 	readTimeout := time.Duration(transferConfig.ReadTimeout) * time.Second
 	writeTimeout := time.Duration(transferConfig.WriteTimeout) * time.Second
 
 	for {
-		select {
-		case <-t.ctx.Done():
+		if ctx.Err() != nil {
 			return nil
-		default:
 		}
 
 		// 设置读取超时
@@ -316,7 +310,7 @@ func (t *Transfer) forwardData(src, dst net.Conn, direction string) error {
 			if isClosedConnError(err) {
 				return nil
 			}
-			if t.OnError != nil && t.isRunning {
+			if t.OnError != nil && t.IsRunning() {
 				t.OnError(fmt.Errorf("读取数据失败 [%s]: %v", direction, err))
 			}
 			return err
@@ -331,7 +325,7 @@ func (t *Transfer) forwardData(src, dst net.Conn, direction string) error {
 				if isClosedConnError(err) {
 					return nil
 				}
-				if t.OnError != nil && t.isRunning {
+				if t.OnError != nil && t.IsRunning() {
 					t.OnError(fmt.Errorf("写入数据失败 [%s]: %v", direction, err))
 				}
 				return err
@@ -365,6 +359,7 @@ func (t *Transfer) startUDPForward() error {
 	if err != nil {
 		return fmt.Errorf("创建UDP监听器失败: %v", err)
 	}
+	t.udpConn = listener
 
 	// 客户端连接映射（IP:Port -> 连接到目标服务器的连接）
 	clientConnections := make(map[string]*net.UDPConn)
@@ -382,7 +377,7 @@ func (t *Transfer) startUDPForward() error {
 
 	// 启动监听协程
 	go func() {
-		buffer := make([]byte, 4096)
+		buffer := make([]byte, maxUDPPacketSize)
 		for {
 			if !t.IsRunning() {
 				break
@@ -427,7 +422,7 @@ func (t *Transfer) startUDPForward() error {
 				go func(conn *net.UDPConn, client *net.UDPAddr, key string) {
 					defer cleanupConnection(key)
 
-					responseBuffer := make([]byte, 4096)
+					responseBuffer := make([]byte, maxUDPPacketSize)
 					// 设置超时时间，5分钟无数据则关闭连接
 					conn.SetReadDeadline(time.Now().Add(5 * time.Minute))
 
@@ -508,31 +503,29 @@ func (t *Transfer) startUDPForward() error {
 // Stop 停止端口转发
 func (t *Transfer) Stop() error {
 	t.mutex.Lock()
-	defer t.mutex.Unlock()
-
 	if !t.isRunning {
+		t.mutex.Unlock()
 		return nil
 	}
-
 	t.isRunning = false
-
-	// 取消所有操作
 	t.cancel()
+	listener, udpConn := t.listener, t.udpConn
+	t.listener, t.udpConn = nil, nil
+	t.mutex.Unlock()
 
-	// 关闭监听器
-	if t.listener != nil {
-		t.listener.Close()
-		t.listener = nil
+	// 关闭监听器（UDP 模式关闭 socket 才能让读协程退出并释放端口）
+	if listener != nil {
+		listener.Close()
+	}
+	if udpConn != nil {
+		udpConn.Close()
 	}
 
-	// 关闭所有活动连接
+	// 关闭所有活动连接；计数由各 handleConnection 退出时递减
 	t.connMutex.Lock()
 	for conn := range t.connections {
 		conn.Close()
 	}
-	t.connections = make(map[net.Conn]bool)
-	atomic.StoreInt64(&t.activeConnections, 0)
-	atomic.StoreInt64(&t.currentConnections, 0)
 	t.connMutex.Unlock()
 
 	if t.OnStopped != nil {
@@ -569,7 +562,7 @@ func (t *Transfer) GetTransferInfo() (string, string, string, int64, time.Durati
 		duration = time.Since(t.startTime)
 	}
 
-	return t.localAddr, t.targetAddr, t.protocol, t.bytesTransferred, duration
+	return t.localAddr, t.targetAddr, t.protocol, atomic.LoadInt64(&t.bytesTransferred), duration
 }
 
 // GetTransferStats 获取传输统计信息

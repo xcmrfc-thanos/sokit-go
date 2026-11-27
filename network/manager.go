@@ -148,13 +148,17 @@ func (m *NetworkManager) CreateClient(name, host, port, protocol string) (*Clien
 func (m *NetworkManager) StartClient(id string) error {
 	m.mutex.Lock()
 	instance, exists := m.clients[id]
+	var status InstanceStatus
+	if exists {
+		status = instance.Status
+	}
 	m.mutex.Unlock()
 
 	if !exists {
 		return fmt.Errorf("客户端实例不存在: %s", id)
 	}
 
-	if instance.Status == StatusRunning {
+	if status == StatusRunning {
 		return fmt.Errorf("客户端已经在运行中")
 	}
 
@@ -190,13 +194,17 @@ func (m *NetworkManager) StartClient(id string) error {
 func (m *NetworkManager) StopClient(id string) error {
 	m.mutex.Lock()
 	instance, exists := m.clients[id]
+	var status InstanceStatus
+	if exists {
+		status = instance.Status
+	}
 	m.mutex.Unlock()
 
 	if !exists {
 		return fmt.Errorf("客户端实例不存在: %s", id)
 	}
 
-	if instance.Status == StatusStopped {
+	if status == StatusStopped {
 		return nil
 	}
 
@@ -220,20 +228,20 @@ func (m *NetworkManager) StopClient(id string) error {
 
 // DeleteClient 删除客户端
 func (m *NetworkManager) DeleteClient(id string) error {
+	// 锁内只做摘除；停止操作会触发回调重新获取 m.mutex，必须在锁外执行
 	m.mutex.Lock()
-	defer m.mutex.Unlock()
-
 	instance, exists := m.clients[id]
+	if exists {
+		delete(m.clients, id)
+	}
+	m.mutex.Unlock()
+
 	if !exists {
 		return fmt.Errorf("客户端实例不存在: %s", id)
 	}
 
-	// 先停止客户端
-	if instance.Status == StatusRunning {
-		instance.Client.Disconnect()
-	}
-
-	delete(m.clients, id)
+	// 先停止客户端（底层对未运行状态是幂等的）
+	instance.Client.Disconnect()
 
 	if m.OnClientEvent != nil {
 		m.OnClientEvent(instance, "deleted", nil)
@@ -256,9 +264,11 @@ func (m *NetworkManager) ListClients() []*ClientInstance {
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()
 
+	// 返回副本：调用方会在锁外做 JSON 序列化，直接返回共享指针会与回调里的状态写入产生 data race
 	instances := make([]*ClientInstance, 0, len(m.clients))
 	for _, instance := range m.clients {
-		instances = append(instances, instance)
+		cp := *instance
+		instances = append(instances, &cp)
 	}
 
 	return instances
@@ -268,13 +278,17 @@ func (m *NetworkManager) ListClients() []*ClientInstance {
 func (m *NetworkManager) SendToClient(id string, data string) error {
 	m.mutex.RLock()
 	instance, exists := m.clients[id]
+	var status InstanceStatus
+	if exists {
+		status = instance.Status
+	}
 	m.mutex.RUnlock()
 
 	if !exists {
 		return fmt.Errorf("客户端实例不存在: %s", id)
 	}
 
-	if instance.Status != StatusRunning {
+	if status != StatusRunning {
 		return fmt.Errorf("客户端未运行")
 	}
 
@@ -362,13 +376,17 @@ func (m *NetworkManager) CreateServer(name, port, protocol string) (*ServerInsta
 func (m *NetworkManager) StartServer(id string) error {
 	m.mutex.Lock()
 	instance, exists := m.servers[id]
+	var status InstanceStatus
+	if exists {
+		status = instance.Status
+	}
 	m.mutex.Unlock()
 
 	if !exists {
 		return fmt.Errorf("服务端实例不存在: %s", id)
 	}
 
-	if instance.Status == StatusRunning {
+	if status == StatusRunning {
 		return fmt.Errorf("服务端已经在运行中")
 	}
 
@@ -404,13 +422,17 @@ func (m *NetworkManager) StartServer(id string) error {
 func (m *NetworkManager) StopServer(id string) error {
 	m.mutex.Lock()
 	instance, exists := m.servers[id]
+	var status InstanceStatus
+	if exists {
+		status = instance.Status
+	}
 	m.mutex.Unlock()
 
 	if !exists {
 		return fmt.Errorf("服务端实例不存在: %s", id)
 	}
 
-	if instance.Status == StatusStopped {
+	if status == StatusStopped {
 		return nil
 	}
 
@@ -434,20 +456,20 @@ func (m *NetworkManager) StopServer(id string) error {
 
 // DeleteServer 删除服务端
 func (m *NetworkManager) DeleteServer(id string) error {
+	// 锁内只做摘除；停止操作会触发回调重新获取 m.mutex，必须在锁外执行
 	m.mutex.Lock()
-	defer m.mutex.Unlock()
-
 	instance, exists := m.servers[id]
+	if exists {
+		delete(m.servers, id)
+	}
+	m.mutex.Unlock()
+
 	if !exists {
 		return fmt.Errorf("服务端实例不存在: %s", id)
 	}
 
-	// 先停止服务端
-	if instance.Status == StatusRunning {
-		instance.Server.Stop()
-	}
-
-	delete(m.servers, id)
+	// 先停止服务端（底层对未运行状态是幂等的）
+	instance.Server.Stop()
 
 	if m.OnServerEvent != nil {
 		m.OnServerEvent(instance, "deleted", nil)
@@ -472,7 +494,8 @@ func (m *NetworkManager) ListServers() []*ServerInstance {
 
 	instances := make([]*ServerInstance, 0, len(m.servers))
 	for _, instance := range m.servers {
-		instances = append(instances, instance)
+		cp := *instance
+		instances = append(instances, &cp)
 	}
 
 	return instances
@@ -482,13 +505,17 @@ func (m *NetworkManager) ListServers() []*ServerInstance {
 func (m *NetworkManager) SendToServer(id string, data string) error {
 	m.mutex.RLock()
 	instance, exists := m.servers[id]
+	var status InstanceStatus
+	if exists {
+		status = instance.Status
+	}
 	m.mutex.RUnlock()
 
 	if !exists {
 		return fmt.Errorf("服务端实例不存在: %s", id)
 	}
 
-	if instance.Status != StatusRunning {
+	if status != StatusRunning {
 		return fmt.Errorf("服务端未运行")
 	}
 
@@ -602,13 +629,17 @@ func (m *NetworkManager) CreateTransferWithID(id, name, localHost, localPort, ta
 func (m *NetworkManager) StartTransfer(id string) error {
 	m.mutex.Lock()
 	instance, exists := m.transfers[id]
+	var status InstanceStatus
+	if exists {
+		status = instance.Status
+	}
 	m.mutex.Unlock()
 
 	if !exists {
 		return fmt.Errorf("转发实例不存在: %s", id)
 	}
 
-	if instance.Status == StatusRunning {
+	if status == StatusRunning {
 		return fmt.Errorf("转发已经在运行中")
 	}
 
@@ -644,13 +675,17 @@ func (m *NetworkManager) StartTransfer(id string) error {
 func (m *NetworkManager) StopTransfer(id string) error {
 	m.mutex.Lock()
 	instance, exists := m.transfers[id]
+	var status InstanceStatus
+	if exists {
+		status = instance.Status
+	}
 	m.mutex.Unlock()
 
 	if !exists {
 		return fmt.Errorf("转发实例不存在: %s", id)
 	}
 
-	if instance.Status == StatusStopped {
+	if status == StatusStopped {
 		return nil
 	}
 
@@ -674,20 +709,20 @@ func (m *NetworkManager) StopTransfer(id string) error {
 
 // DeleteTransfer 删除转发
 func (m *NetworkManager) DeleteTransfer(id string) error {
+	// 锁内只做摘除；停止操作会触发回调重新获取 m.mutex，必须在锁外执行
 	m.mutex.Lock()
-	defer m.mutex.Unlock()
-
 	instance, exists := m.transfers[id]
+	if exists {
+		delete(m.transfers, id)
+	}
+	m.mutex.Unlock()
+
 	if !exists {
 		return fmt.Errorf("转发实例不存在: %s", id)
 	}
 
-	// 先停止转发
-	if instance.Status == StatusRunning {
-		instance.Transfer.Stop()
-	}
-
-	delete(m.transfers, id)
+	// 先停止转发（底层对未运行状态是幂等的）
+	instance.Transfer.Stop()
 
 	if m.OnTransferEvent != nil {
 		m.OnTransferEvent(instance, "deleted", nil)
@@ -710,14 +745,15 @@ func (m *NetworkManager) ListTransfers() []*TransferInstance {
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()
 
+	// 返回副本并在副本上填充统计，避免在读锁下写共享字段
 	instances := make([]*TransferInstance, 0, len(m.transfers))
 	for _, instance := range m.transfers {
-		// 更新统计信息
-		if instance.Transfer != nil {
-			instance.Connections = int64(instance.Transfer.GetActiveConnections())
-			instance.BytesTransferred = instance.Transfer.GetBytesTransferred()
+		cp := *instance
+		if cp.Transfer != nil {
+			cp.Connections = int64(cp.Transfer.GetActiveConnections())
+			cp.BytesTransferred = cp.Transfer.GetBytesTransferred()
 		}
-		instances = append(instances, instance)
+		instances = append(instances, &cp)
 	}
 
 	return instances

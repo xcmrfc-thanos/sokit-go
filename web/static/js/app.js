@@ -83,7 +83,7 @@
                     break;
 
                 case 'client_data_received':
-                    if (data) this.appendData('client-receive-data', '[' + (data.time || '') + '] ' + (data.data !== undefined ? data.data : ''));
+                    if (data) this.appendDataBatch('client-receive-data', data, false);
                     break;
 
                 case 'server_started':
@@ -114,7 +114,7 @@
                     break;
 
                 case 'server_data_received':
-                    if (data) this.appendData('server-receive-data', '[' + (data.time || '') + '] ' + (data.address || '') + ': ' + (data.data !== undefined ? data.data : ''));
+                    if (data) this.appendDataBatch('server-receive-data', data, true);
                     break;
 
                 case 'transfer_started':
@@ -233,6 +233,7 @@
                 this.statsRefreshTimer = null;
             }
             if (tabName === 'tools') {
+                var self = this;
                 this.refreshStatistics();
                 this.statsRefreshTimer = setInterval(function () {
                     self.refreshStatistics();
@@ -501,11 +502,30 @@
         },
 
         appendData: function (id, data) {
+            this.appendLines(id, [data]);
+        },
+
+        // 服务端按实例批量推送：{items: [{time, address, data}], dropped}；兼容旧的单条格式
+        appendDataBatch: function (id, msg, withAddress) {
+            var items = msg.items || [msg];
+            var lines = [];
+            for (var i = 0; i < items.length; i++) {
+                var it = items[i];
+                var prefix = '[' + (it.time || '') + '] ' + (withAddress ? (it.address || '') + ': ' : '');
+                lines.push(prefix + (it.data !== undefined ? it.data : ''));
+            }
+            if (msg.dropped > 0) {
+                lines.push('[... 流量过大，已省略 ' + msg.dropped + ' 条数据 ...]');
+            }
+            this.appendLines(id, lines);
+        },
+
+        // 一批行只做一次拼接/裁剪/写回，避免每条数据都对整个文本框 split 一遍
+        appendLines: function (id, newLines) {
             var element = document.getElementById(id);
-            if (!element) return;
+            if (!element || newLines.length === 0) return;
             var maxLines = 2000;
-            var current = element.value;
-            var newVal = current ? current + data + '\n' : data + '\n';
+            var newVal = element.value + newLines.join('\n') + '\n';
             var lines = newVal.split('\n');
             if (lines.length > maxLines) {
                 newVal = lines.slice(-maxLines).join('\n');

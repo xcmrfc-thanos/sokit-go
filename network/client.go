@@ -1,7 +1,9 @@
 package network
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"sync"
@@ -15,6 +17,7 @@ type Client struct {
 	host        string
 	port        string
 	isConnected bool
+	connecting  bool
 	mutex       sync.RWMutex
 
 	// 回调函数
@@ -31,85 +34,66 @@ func NewClient() *Client {
 	}
 }
 
-// Connect 连接到服务器
+// Connect 连接到服务器。拨号（最长 10s）在锁外进行，避免期间阻塞 IsConnected/Send 等调用。
 func (c *Client) Connect(host, port, protocol string) error {
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
-
-	if c.isConnected {
-		return fmt.Errorf("已经连接到服务器")
-	}
-
-	c.host = host
-	c.port = port
-	c.connType = strings.ToUpper(protocol)
-
-	var err error
-
-	switch c.connType {
-	case "TCP":
-		err = c.connectTCP()
-	case "UDP":
-		err = c.connectUDP()
-	default:
+	connType := strings.ToUpper(protocol)
+	if connType != "TCP" && connType != "UDP" {
 		return fmt.Errorf("不支持的协议: %s", protocol)
 	}
 
+	c.mutex.Lock()
+	if c.isConnected || c.connecting {
+		c.mutex.Unlock()
+		return fmt.Errorf("已经连接到服务器")
+	}
+	c.connecting = true
+	c.host = host
+	c.port = port
+	c.connType = connType
+	c.mutex.Unlock()
+
+	address := net.JoinHostPort(host, port)
+	conn, err := net.DialTimeout(strings.ToLower(connType), address, 10*time.Second)
+
+	c.mutex.Lock()
+	c.connecting = false
+	if err == nil {
+		c.conn = conn
+		c.isConnected = true
+	}
+	c.mutex.Unlock()
+
 	if err != nil {
+		err = fmt.Errorf("%s连接失败: %v", connType, err)
 		if c.OnError != nil {
 			c.OnError(err)
 		}
 		return err
 	}
 
-	c.isConnected = true
-
 	if c.OnConnected != nil {
 		c.OnConnected()
 	}
 
 	// 启动数据接收协程
-	go c.receiveData()
+	go c.receiveData(conn)
 
 	return nil
 }
 
-// connectTCP 建立TCP连接
-func (c *Client) connectTCP() error {
-	address := fmt.Sprintf("%s:%s", c.host, c.port)
-	conn, err := net.DialTimeout("tcp", address, 10*time.Second)
-	if err != nil {
-		return fmt.Errorf("TCP连接失败: %v", err)
-	}
-
-	c.conn = conn
-	return nil
-}
-
-// connectUDP 建立UDP连接
-func (c *Client) connectUDP() error {
-	address := fmt.Sprintf("%s:%s", c.host, c.port)
-	conn, err := net.DialTimeout("udp", address, 10*time.Second)
-	if err != nil {
-		return fmt.Errorf("UDP连接失败: %v", err)
-	}
-
-	c.conn = conn
-	return nil
-}
-
-// Disconnect 断开连接
+// Disconnect 断开连接。关闭底层连接会让接收协程的 Read 立即返回，无需等待读超时。
 func (c *Client) Disconnect() error {
 	c.mutex.Lock()
-	defer c.mutex.Unlock()
-
 	if !c.isConnected || c.conn == nil {
+		c.mutex.Unlock()
 		return nil
 	}
-
-	err := c.conn.Close()
+	conn := c.conn
 	c.isConnected = false
 	c.conn = nil
+	c.mutex.Unlock()
+
+	err := conn.Close()
 
 	if c.OnDisconnected != nil {
 		c.OnDisconnected()
@@ -118,16 +102,18 @@ func (c *Client) Disconnect() error {
 	return err
 }
 
-// Send 发送数据
+// Send 发送数据。写操作不持锁：对端不读导致 Write 阻塞时，Disconnect 仍能关闭连接使其返回。
 func (c *Client) Send(data []byte) error {
 	c.mutex.RLock()
-	defer c.mutex.RUnlock()
+	conn := c.conn
+	connected := c.isConnected
+	c.mutex.RUnlock()
 
-	if !c.isConnected || c.conn == nil {
+	if !connected || conn == nil {
 		return fmt.Errorf("未连接到服务器")
 	}
 
-	_, err := c.conn.Write(data)
+	_, err := conn.Write(data)
 	if err != nil {
 		if c.OnError != nil {
 			c.OnError(err)
@@ -143,8 +129,8 @@ func (c *Client) SendString(data string) error {
 	return c.Send([]byte(data))
 }
 
-// receiveData 接收数据的协程
-func (c *Client) receiveData() {
+// receiveData 接收数据的协程。阻塞读，不再每秒设置读超时空转。
+func (c *Client) receiveData(conn net.Conn) {
 	defer func() {
 		if r := recover(); r != nil {
 			if c.OnError != nil {
@@ -153,64 +139,44 @@ func (c *Client) receiveData() {
 		}
 	}()
 
-	buffer := make([]byte, 4096)
+	// TCP 4KB 足够；UDP 需能容纳最大数据报，否则大包被静默截断
+	bufSize := 4096
+	if _, ok := conn.(*net.UDPConn); ok {
+		bufSize = maxUDPPacketSize
+	}
+	buffer := make([]byte, bufSize)
 
-	for c.isConnected {
-		c.mutex.RLock()
-		if c.conn == nil {
-			c.mutex.RUnlock()
-			break
-		}
-
-		// 设置读取超时
-		err := c.conn.SetReadDeadline(time.Now().Add(1 * time.Second))
-		if err != nil {
-			c.mutex.RUnlock()
-			if c.OnError != nil {
-				c.OnError(err)
-			}
-			break
-		}
-
-		n, err := c.conn.Read(buffer)
-		c.mutex.RUnlock()
-
-		if err != nil {
-			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-				// 超时继续循环
-				continue
-			}
-
-			// 只有在连接真正中断时才退出
-			if c.OnError != nil {
-				c.OnError(err)
-			}
-
-			// 检查连接是否真的断开了
-			c.mutex.Lock()
-			if c.isConnected && c.conn != nil {
-				c.isConnected = false
-				c.conn.Close()
-				c.conn = nil
-			}
-			c.mutex.Unlock()
-			break
-		}
-
+	for {
+		n, err := conn.Read(buffer)
 		if n > 0 && c.OnDataReceived != nil {
 			data := make([]byte, n)
 			copy(data, buffer[:n])
 			c.OnDataReceived(data)
 		}
-	}
+		if err == nil {
+			continue
+		}
 
-	// 只有在连接真正断开时才调用OnDisconnected
-	c.mutex.RLock()
-	wasConnected := c.isConnected
-	c.mutex.RUnlock()
+		// 仍是当前连接说明是对端关闭/网络错误；否则是 Disconnect 主动关闭，已由其触发回调
+		c.mutex.Lock()
+		owned := c.conn == conn
+		if owned {
+			c.isConnected = false
+			c.conn = nil
+		}
+		c.mutex.Unlock()
+		if !owned {
+			return
+		}
 
-	if wasConnected && c.OnDisconnected != nil {
-		c.OnDisconnected()
+		conn.Close()
+		if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) && c.OnError != nil {
+			c.OnError(err)
+		}
+		if c.OnDisconnected != nil {
+			c.OnDisconnected()
+		}
+		return
 	}
 }
 

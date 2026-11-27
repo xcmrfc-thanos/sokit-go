@@ -8,6 +8,9 @@ import (
 	"time"
 )
 
+// maxUDPPacketSize UDP 单个数据报的最大载荷，缓冲区小于它会静默截断大包
+const maxUDPPacketSize = 65535
+
 // Connection 表示一个客户端连接
 type Connection struct {
 	ID       string
@@ -51,14 +54,7 @@ func (c *Connection) Send(data []byte) error {
 
 	_, err := conn.Write(data)
 	if err != nil {
-		c.mutex.Lock()
-		if c.IsActive && c.Conn != nil {
-			c.IsActive = false
-			if c.OnDisconnected != nil {
-				c.OnDisconnected()
-			}
-		}
-		c.mutex.Unlock()
+		c.Close()
 		return fmt.Errorf("发送数据失败: %v", err)
 	}
 
@@ -70,17 +66,18 @@ func (c *Connection) SendString(data string) error {
 	return c.Send([]byte(data))
 }
 
-// Close 关闭连接
+// Close 关闭连接。回调在锁外执行，避免回调里再取 Server.mutex 时与 Stop 互相等待。
 func (c *Connection) Close() error {
 	c.mutex.Lock()
-	defer c.mutex.Unlock()
-
 	if !c.IsActive || c.Conn == nil {
+		c.mutex.Unlock()
 		return nil
 	}
-
 	c.IsActive = false
-	err := c.Conn.Close()
+	conn := c.Conn
+	c.mutex.Unlock()
+
+	err := conn.Close()
 
 	if c.OnDisconnected != nil {
 		c.OnDisconnected()
@@ -152,8 +149,12 @@ func (s *Server) Start(port, protocol string) error {
 		s.OnStarted()
 	}
 
-	// 启动监听协程
-	go s.acceptConnections()
+	// 启动监听协程（把监听对象作为参数传入，避免与 Stop 置 nil 产生竞态）
+	if s.protocol == "TCP" {
+		go s.acceptTCPConnections(s.listener)
+	} else {
+		go s.acceptUDPConnections(s.udpConn)
+	}
 
 	return nil
 }
@@ -190,30 +191,28 @@ func (s *Server) startUDP() error {
 // Stop 停止服务器
 func (s *Server) Stop() error {
 	s.mutex.Lock()
-	defer s.mutex.Unlock()
-
 	if !s.isRunning {
+		s.mutex.Unlock()
 		return nil
 	}
 
-	// 先设置为停止状态，防止acceptConnections协程报错
+	// 先设置为停止状态，防止accept协程报错；在锁内摘出待关闭对象，锁外关闭，
+	// 否则 Connection.Close -> OnDisconnected -> removeConnection 会重入 s.mutex 死锁。
 	s.isRunning = false
-
-	// 关闭所有客户端连接
-	for _, conn := range s.connections {
-		conn.Close()
-	}
+	connections := s.connections
 	s.connections = make(map[string]*Connection)
+	listener, udpConn := s.listener, s.udpConn
+	s.listener, s.udpConn = nil, nil
+	s.mutex.Unlock()
 
-	// 关闭监听器
-	if s.listener != nil {
-		s.listener.Close()
-		s.listener = nil
+	if listener != nil {
+		listener.Close()
 	}
-
-	if s.udpConn != nil {
-		s.udpConn.Close()
-		s.udpConn = nil
+	if udpConn != nil {
+		udpConn.Close()
+	}
+	for _, conn := range connections {
+		conn.Close()
 	}
 
 	if s.OnStopped != nil {
@@ -223,24 +222,15 @@ func (s *Server) Stop() error {
 	return nil
 }
 
-// acceptConnections 接受连接的协程
-func (s *Server) acceptConnections() {
-	if s.protocol == "TCP" {
-		s.acceptTCPConnections()
-	} else if s.protocol == "UDP" {
-		s.acceptUDPConnections()
-	}
-}
-
 // acceptTCPConnections 接受TCP连接
-func (s *Server) acceptTCPConnections() {
-	for s.isRunning {
-		conn, err := s.listener.Accept()
+func (s *Server) acceptTCPConnections(listener net.Listener) {
+	for {
+		conn, err := listener.Accept()
 		if err != nil {
-			if s.isRunning && s.OnError != nil {
+			if s.IsRunning() && s.OnError != nil {
 				s.OnError(err)
 			}
-			break
+			return
 		}
 
 		// 创建新连接
@@ -261,8 +251,11 @@ func (s *Server) acceptTCPConnections() {
 			}
 		}
 
-		// 添加到连接列表
-		s.addConnection(connectionID, connection)
+		// 添加到连接列表（Stop 已执行则直接关闭，避免泄漏）
+		if !s.addConnection(connectionID, connection) {
+			conn.Close()
+			return
+		}
 
 		// 通知新连接
 		if s.OnClientConnected != nil {
@@ -270,21 +263,21 @@ func (s *Server) acceptTCPConnections() {
 		}
 
 		// 启动数据接收协程
-		go s.receiveTCPData(connection)
+		go s.receiveTCPData(connection, conn)
 	}
 }
 
 // acceptUDPConnections 接受UDP连接
-func (s *Server) acceptUDPConnections() {
-	buffer := make([]byte, 4096)
+func (s *Server) acceptUDPConnections(udpConn *net.UDPConn) {
+	buffer := make([]byte, maxUDPPacketSize)
 
-	for s.isRunning {
-		n, remoteAddr, err := s.udpConn.ReadFromUDP(buffer)
+	for {
+		n, remoteAddr, err := udpConn.ReadFromUDP(buffer)
 		if err != nil {
-			if s.isRunning && s.OnError != nil {
+			if s.IsRunning() && s.OnError != nil {
 				s.OnError(err)
 			}
-			break
+			return
 		}
 
 		// 为UDP创建虚拟连接
@@ -318,7 +311,9 @@ func (s *Server) acceptUDPConnections() {
 			}
 
 			// 添加到连接列表
-			s.addConnection(connectionID, connection)
+			if !s.addConnection(connectionID, connection) {
+				return
+			}
 
 			// 通知新连接
 			if s.OnClientConnected != nil {
@@ -339,42 +334,35 @@ func (s *Server) acceptUDPConnections() {
 	}
 }
 
-// receiveTCPData 接收TCP数据的协程
-func (s *Server) receiveTCPData(conn *Connection) {
+// receiveTCPData 接收TCP数据的协程。
+// 阻塞读即可：Close/Stop 关闭底层连接会让 Read 立即返回错误。
+// 不再设置 1s 读超时——旧实现把超时当成断开，空闲 1s 的客户端会被踢掉，且每秒空转唤醒。
+func (s *Server) receiveTCPData(conn *Connection, netConn net.Conn) {
+	defer conn.Close()
+
 	buffer := make([]byte, 4096)
-
-	for conn.GetIsActive() {
-		conn.mutex.RLock()
-		netConn := conn.Conn
-		conn.mutex.RUnlock()
-		if netConn == nil {
-			break
-		}
-
-		if err := netConn.SetReadDeadline(time.Now().Add(1 * time.Second)); err != nil {
-			break
-		}
-
+	for {
 		n, err := netConn.Read(buffer)
-		if err != nil {
-			break
-		}
-
 		if n > 0 && conn.OnDataReceived != nil {
 			data := make([]byte, n)
 			copy(data, buffer[:n])
 			conn.OnDataReceived(data)
 		}
+		if err != nil {
+			return
+		}
 	}
-
-	conn.Close()
 }
 
-// addConnection 添加连接
-func (s *Server) addConnection(id string, conn *Connection) {
+// addConnection 添加连接；服务器已停止时返回 false
+func (s *Server) addConnection(id string, conn *Connection) bool {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
+	if !s.isRunning {
+		return false
+	}
 	s.connections[id] = conn
+	return true
 }
 
 // removeConnection 移除连接

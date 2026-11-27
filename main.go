@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -38,9 +39,12 @@ type WebApp struct {
 	clientsMutex sync.RWMutex
 	ctx          context.Context
 	cancel       context.CancelFunc
-	// 数据广播限制
-	dataBroadcastMutex sync.Mutex
-	lastDataBroadcast  time.Time
+	// 收到的数据按实例批量合并，定时推送（替代旧的全局「每秒最多 1 条」限流，后者会静默丢数据）
+	dataMu      sync.Mutex
+	pendingData map[string]*dataBatch
+	// 广播通道满时的丢弃计数，用于限频打日志
+	droppedBroadcasts atomic.Int64
+	lastDropLog       atomic.Int64
 	// 工具组件
 	dataFormat *utils.DataFormat
 	statistics *utils.Statistics
@@ -58,6 +62,30 @@ type WebApp struct {
 // 	UpdateAt time.Time
 // }
 
+// 数据推送批量参数：每个实例每个刷新周期最多推送 dataBatchMaxItems 条 / dataBatchMaxBytes 字节，
+// 超出部分计入 dropped 由前端提示，保证高流量下 CPU、带宽和浏览器渲染开销有上限。
+const (
+	dataFlushInterval = 200 * time.Millisecond
+	dataBatchMaxItems = 200
+	dataBatchMaxBytes = 64 * 1024
+)
+
+// dataItem 一条收到的数据
+type dataItem struct {
+	Time    string `json:"time"`
+	Address string `json:"address,omitempty"`
+	Data    string `json:"data"`
+}
+
+// dataBatch 某个实例在一个刷新周期内累积的数据
+type dataBatch struct {
+	msgType    string
+	instanceID string
+	items      []dataItem
+	bytes      int
+	dropped    int
+}
+
 // WebSocketMessage WebSocket消息结构
 type WebSocketMessage struct {
 	Type string      `json:"type"`
@@ -68,12 +96,13 @@ type WebSocketMessage struct {
 func NewWebApp() *WebApp {
 	ctx, cancel := context.WithCancel(context.Background())
 	app := &WebApp{
-		manager:   network.NewNetworkManager(),
-		upgrader:  websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }},
-		clients:   make(map[*websocket.Conn]*ClientInfo),
-		broadcast: make(chan []byte, 1024),
-		ctx:       ctx,
-		cancel:    cancel,
+		manager:     network.NewNetworkManager(),
+		upgrader:    websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }},
+		clients:     make(map[*websocket.Conn]*ClientInfo),
+		broadcast:   make(chan []byte, 1024),
+		ctx:         ctx,
+		cancel:      cancel,
+		pendingData: make(map[string]*dataBatch),
 	}
 
 	// 初始化组件
@@ -131,6 +160,13 @@ func (app *WebApp) initComponents() {
 func (app *WebApp) setupManagerCallbacks() {
 	// 客户端事件回调
 	app.manager.OnClientEvent = func(instance *network.ClientInstance, event string, data interface{}) {
+		// 数据事件是逐包的热路径：只进批量队列，不再逐包序列化广播通用 client_event（前端也未消费）
+		if event == "data_received" {
+			payload, _ := data.(string)
+			app.queueData("client_data_received", instance.ID, "", payload)
+			return
+		}
+
 		app.broadcastMessage("client_event", map[string]interface{}{
 			"instance_id":   instance.ID,
 			"instance_name": instance.Name,
@@ -153,12 +189,6 @@ func (app *WebApp) setupManagerCallbacks() {
 				"status":      "disconnected",
 				"time":        time.Now().Format("2006-01-02 15:04:05"),
 			})
-		case "data_received":
-			app.broadcastDataMessage("client_data_received", map[string]interface{}{
-				"instance_id": instance.ID,
-				"data":        data,
-				"time":        time.Now().Format("2006-01-02 15:04:05"),
-			})
 		case "error":
 			app.broadcastMessage("client_error", map[string]interface{}{
 				"instance_id": instance.ID,
@@ -170,6 +200,15 @@ func (app *WebApp) setupManagerCallbacks() {
 
 	// 服务器事件回调
 	app.manager.OnServerEvent = func(instance *network.ServerInstance, event string, data interface{}) {
+		if event == "data_received" {
+			if dataMap, ok := data.(map[string]interface{}); ok {
+				address, _ := dataMap["address"].(string)
+				payload, _ := dataMap["data"].(string)
+				app.queueData("server_data_received", instance.ID, address, payload)
+			}
+			return
+		}
+
 		app.broadcastMessage("server_event", map[string]interface{}{
 			"instance_id":   instance.ID,
 			"instance_name": instance.Name,
@@ -204,15 +243,6 @@ func (app *WebApp) setupManagerCallbacks() {
 				"address":     data,
 				"time":        time.Now().Format("2006-01-02 15:04:05"),
 			})
-		case "data_received":
-			if dataMap, ok := data.(map[string]interface{}); ok {
-				app.broadcastDataMessage("server_data_received", map[string]interface{}{
-					"instance_id": instance.ID,
-					"address":     dataMap["address"],
-					"data":        dataMap["data"],
-					"time":        time.Now().Format("2006-01-02 15:04:05"),
-				})
-			}
 		case "error":
 			app.broadcastMessage("server_error", map[string]interface{}{
 				"instance_id": instance.ID,
@@ -224,6 +254,12 @@ func (app *WebApp) setupManagerCallbacks() {
 
 	// 转发事件回调
 	app.manager.OnTransferEvent = func(instance *network.TransferInstance, event string, data interface{}) {
+		// 每转发一个数据块触发一次，且在转发协程里同步执行：逐块广播会直接拖慢转发吞吐。
+		// 连接数/字节数已由 runTransferListTicker 每 2s 推送，这里直接忽略。
+		if event == "data_transferred" {
+			return
+		}
+
 		app.broadcastMessage("transfer_event", map[string]interface{}{
 			"instance_id":   instance.ID,
 			"instance_name": instance.Name,
@@ -256,18 +292,68 @@ func (app *WebApp) setupManagerCallbacks() {
 	}
 }
 
-// broadcastDataMessage 带频率限制的数据广播（最多每秒1次）
-func (app *WebApp) broadcastDataMessage(msgType string, data interface{}) {
-	app.dataBroadcastMutex.Lock()
-	defer app.dataBroadcastMutex.Unlock()
+// queueData 把收到的数据放入对应实例的批量队列，由 runDataFlusher 定时推送
+func (app *WebApp) queueData(msgType, instanceID, address, payload string) {
+	key := msgType + "|" + instanceID
 
-	now := time.Now()
-	if now.Sub(app.lastDataBroadcast) < time.Second {
-		return // 频率限制，跳过此次广播
+	app.dataMu.Lock()
+	defer app.dataMu.Unlock()
+
+	b := app.pendingData[key]
+	if b == nil {
+		b = &dataBatch{msgType: msgType, instanceID: instanceID}
+		app.pendingData[key] = b
+	}
+	if len(b.items) >= dataBatchMaxItems || (len(b.items) > 0 && b.bytes+len(payload) > dataBatchMaxBytes) {
+		b.dropped++
+		return
+	}
+	b.items = append(b.items, dataItem{
+		Time:    time.Now().Format("2006-01-02 15:04:05"),
+		Address: address,
+		Data:    payload,
+	})
+	b.bytes += len(payload)
+}
+
+// runDataFlusher 定期把累积的数据合并成每实例一条消息推送
+func (app *WebApp) runDataFlusher() {
+	ticker := time.NewTicker(dataFlushInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-app.ctx.Done():
+			return
+		case <-ticker.C:
+			app.flushData()
+		}
+	}
+}
+
+func (app *WebApp) flushData() {
+	app.dataMu.Lock()
+	if len(app.pendingData) == 0 {
+		app.dataMu.Unlock()
+		return
+	}
+	pending := app.pendingData
+	app.pendingData = make(map[string]*dataBatch, len(pending))
+	app.dataMu.Unlock()
+
+	app.clientsMutex.RLock()
+	n := len(app.clients)
+	app.clientsMutex.RUnlock()
+	if n == 0 {
+		return // 没有浏览器在看，无需序列化
 	}
 
-	app.lastDataBroadcast = now
-	app.broadcastMessage(msgType, data)
+	for _, b := range pending {
+		app.broadcastMessage(b.msgType, map[string]interface{}{
+			"instance_id": b.instanceID,
+			"items":       b.items,
+			"dropped":     b.dropped,
+		})
+	}
 }
 
 // broadcastMessage 广播消息到所有WebSocket客户端
@@ -286,8 +372,13 @@ func (app *WebApp) broadcastMessage(msgType string, data interface{}) {
 	select {
 	case app.broadcast <- jsonData:
 	default:
-		// 如果广播通道满了，记录日志但不阻塞
-		app.logger.Warn("广播通道已满，消息被丢弃")
+		// 通道满时不阻塞；日志限频（每 5s 最多一条），否则高流量下每丢一条就同步写一次磁盘，雪上加霜
+		app.droppedBroadcasts.Add(1)
+		now := time.Now().UnixNano()
+		last := app.lastDropLog.Load()
+		if now-last >= int64(5*time.Second) && app.lastDropLog.CompareAndSwap(last, now) {
+			app.logger.Warn("广播通道已满，近 5 秒内丢弃 %d 条消息", app.droppedBroadcasts.Swap(0))
+		}
 	}
 }
 
@@ -321,9 +412,10 @@ func (app *WebApp) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 	app.clientsMutex.Lock()
 	app.clients[conn] = clientInfo
+	total := len(app.clients)
 	app.clientsMutex.Unlock()
 
-	app.logger.Info("新的WebSocket客户端连接，总连接数: %d", len(app.clients))
+	app.logger.Info("新的WebSocket客户端连接，总连接数: %d", total)
 
 	for {
 		var msg WebSocketMessage
@@ -1063,6 +1155,7 @@ func (app *WebApp) runTransferListTicker() {
 func (app *WebApp) run() {
 	go app.handleBroadcast()
 	go app.runTransferListTicker()
+	go app.runDataFlusher()
 	r := app.setupRoutes()
 
 	config := utils.GetConfig()
