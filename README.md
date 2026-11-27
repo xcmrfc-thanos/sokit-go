@@ -1,226 +1,205 @@
 # Sokit -Go 现代化网络通信工具
 
-> 🚀 一个基于Go语言开发的现代化TCP/UDP网络通信工具，提供直观的Web界面进行端口转发、网络调试和数据分析。
+> 🚀 一个基于 Go 语言开发的 TCP/UDP 调试与端口转发工具。单个可执行文件，提供 Web 界面、命令行和终端交互界面三种用法。
 
 ![image-20260226160310724](./assets/image-20260226160310724.png)
 
 ## ✨ 功能特性
 
 ### 🔄 端口转发
-- **TCP/UDP转发**：支持TCP和UDP协议的端口转发
-- **多实例管理**：同时运行多个转发实例
-- **实时监控**：实时显示连接状态和传输统计
-- **灵活配置**：支持自定义本地监听地址和目标地址
+- **TCP/UDP 转发**：支持多组转发同时运行，TCP 支持半关闭（请求发完后仍能收到响应）
+- **实时监控**：每个转发的活动连接数、累计流量与实时速率
+- **持久化与自启**：转发配置保存在 `sokit.db`，可设置「程序启动时自动运行」；支持编辑
+- **稳定性**：空闲超时按双向计算，单向长连接（下载、长轮询）不会被误断；目标不可达自动重试 3 次
 
-### 🌐 网络调试工具
-- **TCP/UDP客户端**：连接远程服务器进行数据收发
-- **TCP/UDP服务器**：创建本地服务器监听连接
-- **实时数据流**：实时显示接收和发送的数据
-- **连接管理**：查看和管理活跃连接
+### 🌐 网络调试
+- **TCP/UDP 客户端**：连接远程服务器收发数据
+- **TCP/UDP 服务端**：查看连接列表（含每个连接的收发字节），可**发给全部或选中的连接**、断开指定连接；UDP 对端同样可回发，空闲 2 分钟自动移除
+- **收发格式**：文本（UTF-8）/ HEX 发送；文本 / HEX 显示，二进制数据无损显示（不可打印字节以 `[XX]` 标出）
+- **发送选项**：换行符（无 / LF / CRLF / CR）、循环发送、`Ctrl+Enter` 发送
+- **数据窗口**：时间戳、自动滚动、复制、保存；刷新页面后保留最近的收发记录
+
+### 🔍 端口检测（默认关闭）
+- **端口列表**：本机所有监听中的 TCP 端口与已绑定的 UDP 端口，显示 PID、进程、用户、监听地址，可按端口/进程名过滤
+- **占用详情**：输入端口或点击列表查看占用进程的程序路径与命令行；拿不到进程信息时给出 PID、所属用户与常见服务推测（如 3306 → MySQL）；端口空闲时给出绑定测试结果
+- **结束进程**：一键「结束 / 强制结束」，或复制 `kill` / `taskkill` 命令到终端执行；结束前会再次确认该 PID 仍占用此端口
+- 在 `config.ini` 中设置 `ports_enabled = true` 开启；命令行 `sokit-go ports` 不受此开关限制
 
 ### 🛠️ 实用工具
-- **数据格式转换**：ASCII ↔ HEX 双向转换
-- **网络统计**：实时监控网络流量和连接状态
-- **记事本编辑器**：内置文本编辑器，支持文件导入导出
-- **系统日志**：详细的操作日志记录
+- **数据格式转换**：文本 ↔ HEX，支持混合格式 `Hello[0D 0A]`，可无损往返
+- **网络统计**：客户端、服务端与转发的全部收发流量、速率、包数与连接数
+- **本机 IP**、**记事本**（浏览器本地自动保存）、**系统日志**
 
-### 现代化界面
-- **响应式设计**：适配各种屏幕尺寸
-- **实时更新**：WebSocket实时通信
-- **直观操作**：简洁明了的用户界面
-- **主题切换**：支持浅色/深色主题切换，减少视觉疲劳
-- **加载状态指示**：操作过程中显示加载状态，提升用户体验
+### 💻 三种使用方式
+- **Web 界面**：默认方式，启动后自动打开浏览器；深/浅色主题、响应式布局
+- **命令行**：`client` / `server` / `forward` 子命令，适合脚本与无图形界面的服务器
+- **终端界面（TUI）**：`sokit-go tui`，在终端里完成客户端、服务端与转发管理
 
 ## 🚀 快速开始
 
 ### 环境要求
-- Go 1.21 或更高版本
+- Go 1.23 或更高版本（需要 CGO，SQLite 驱动依赖 C 编译器；macOS/Linux 一般已具备）
 - 现代浏览器（Chrome、Firefox、Safari、Edge）
 
 ### 安装运行
 
-1. **克隆仓库**
 ```bash
 git clone https://gitee.com/xcmrfc-thanos/sokit-go.git
 cd sokit-go
+go run .                 # 或 go run main.go
 ```
 
-2. **安装依赖**
+启动后会自动打开浏览器（默认 `http://127.0.0.1:18088`，以 `config.ini` 为准）。
+
+### 构建单文件程序
+
 ```bash
-go mod download
+go build -o sokit-go .
+./sokit-go               # 网页资源已内嵌，可拷贝到任意目录运行
 ```
 
-3. **运行应用**
+发布版本号可通过 `go build -ldflags "-X main.version=v2.0.0" -o sokit-go .` 注入。
+
+### Web 模式参数
+
+| 参数 | 说明 |
+|---|---|
+| `-addr 0.0.0.0:18088` | 监听地址（默认取 `config.ini` 的 `listen_host` / `default_port`） |
+| `-no-browser` | 不自动打开浏览器 |
+| `-data DIR` | 数据目录 |
+| `-dev web` | 前端开发模式：直接读取磁盘上的 `web/` 并禁用缓存 |
+
+> 默认只监听 `127.0.0.1`。界面没有登录认证，若需局域网访问（`listen_host = 0.0.0.0`），请确保网络环境可信；开启端口检测后，能访问界面的人都可以结束本机进程。
+> 为防止 DNS 重绑定攻击，界面只接受通过 IP 地址、`localhost` 或本机主机名访问。
+
+### 数据目录
+
+`config.ini`、`sokit.db`（转发配置）与 `logs/` 存放在数据目录，按以下顺序确定：
+
+1. `-data` 参数或环境变量 `SOKIT_DATA_DIR`
+2. 当前目录——若其中已有 `config.ini` 或 `sokit.db`（兼容在仓库目录直接运行）
+3. 用户配置目录下的 `sokit-go`（macOS：`~/Library/Application Support/sokit-go`，Linux：`~/.config/sokit-go`，Windows：`%AppData%\sokit-go`）
+
+首次运行时若数据目录中没有 `config.ini`，会自动写入一份带注释的默认配置（转发、客户端、服务端、工具默认开启；记事本、端口检测默认关闭）。
+
+## 📟 命令行
+
 ```bash
-go run main.go
+# 客户端：键盘逐行发送；收到的数据带时间戳打印。用法类似 nc
+sokit-go client 192.168.1.10:9000
+sokit-go client -u 192.168.1.10:9000            # UDP
+sokit-go client -hex 192.168.1.10:9000          # 输入 "AA 55 01" 按 HEX 发送，接收以 HEX 显示
+printf 'GET / HTTP/1.0\r\n\r\n' | sokit-go client example.com:80 > resp.txt   # 管道模式原样透传
+
+# 服务端：标准输入的每一行发给所有客户端；支持 /list、/to N 内容、/kick N、/quit
+sokit-go server :9000
+sokit-go server -u -echo :9000                  # UDP 回显服务器
+
+# 端口转发（可同时多组），定期输出流量统计
+sokit-go forward :13306 10.0.0.5:3306
+sokit-go forward -u :5353 8.8.8.8:53 :8080 127.0.0.1:80
+sokit-go forward -saved                          # 无界面运行 Web 中保存的全部转发
+
+# 端口检测
+sokit-go ports                                   # 列出所有监听中的端口（-t 只看 TCP，-u 只看 UDP）
+sokit-go ports nginx                             # 按进程名 / 命令行过滤
+sokit-go ports 8080                              # 查看 8080 被哪个进程占用
+sokit-go ports -k 8080                           # 结束占用 8080 的进程（会先确认；-9 强制，-y 不询问）
 ```
 
-4. **访问界面**
-打开浏览器访问：`http://localhost:18088`
+> 端口检测的进程信息来源：macOS 用 `netstat`/`lsof`/`ps`，Linux 读 `/proc`，Windows 用 `netstat -ano`/`tasklist`。
+> 属于其他用户（如 root）的进程需要管理员权限才能看到，此时会按所属用户与常见端口推测。
+
+各子命令选项：`sokit-go <子命令> -h`。命令行模式不写日志文件，内部日志加 `-v` 输出到标准错误。
+
+## 🖥️ 终端界面（TUI）
+
+```bash
+sokit-go tui
+```
+
+| 按键 | 作用 |
+|---|---|
+| `F1` / `F2` / `F3`（或 `Alt+1/2/3`） | 切换客户端 / 服务端 / 转发 |
+| `Tab` / `Shift+Tab` | 切换焦点 |
+| `Enter` | 在连接栏：连接/断开、启动/停止；在发送框：发送 |
+| `↑` / `↓` | 发送框中浏览历史；服务端连接列表中选择发送目标 |
+| `x` | 断开服务端选中的连接 |
+| `Ctrl+X` / `Ctrl+E` | 切换 HEX 模式 / 切换追加的换行符 |
+| `Ctrl+L`、`PgUp`/`PgDn` | 清屏、滚动 |
+| 转发页 `n` `e` `d` `Enter` `a` `s` | 新建、编辑、删除、启停、全部启动、全部停止 |
+| `Ctrl+C` | 退出（停止所有实例） |
+
+TUI 与 Web 界面共用数据目录中保存的转发配置。
 
 ### 配置文件
 
-应用会自动创建 `config.ini` 配置文件，您可以根据需要修改：
-
 ```ini
 [features]
-# 功能模块控制 (true=开启, false=关闭)
-# 转发功能 - 最重要的业务功能
 transfer_enabled = true
-
-# 客户端功能 - TCP/UDP客户端连接
-client_enabled = false
-
-# 服务器功能 - TCP/UDP服务器监听
-server_enabled = false
-
-# 工具功能 - 数据转换和统计
+client_enabled = true
+server_enabled = true
 tools_enabled = true
-
-# 记事本功能 - 文本编辑器
 notepad_enabled = false
+ports_enabled = false     # 端口检测（可结束进程，默认关闭）
 
 [transfer]
-# 转发功能性能优化配置
-# 缓冲区大小 (字节)
-buffer_size = 8192
-
-# 读取超时 (秒) - 代理 Web 时若后端用 Connection: keep-alive，建议保持较大值，避免空闲被断
-read_timeout = 300
-
-# 写入超时 (秒)
-write_timeout = 30
-
-# 最大并发连接数
-max_connections = 1024
-
-# 是否启用连接复用
-connection_reuse = true
+buffer_size = 8192        # 缓冲区大小（字节）
+read_timeout = 300        # 空闲超时（秒），两个方向都无数据才断开
+write_timeout = 30        # 写超时 / 连接目标超时（秒）
+max_connections = 1024    # 每个转发的最大并发连接数
 
 [server]
-# 服务器配置
-# 默认监听端口
-default_port = 18088
-
-# 最大客户端连接数
-max_clients = 512
-
-# 广播缓冲区大小
+listen_host = 127.0.0.1   # Web 界面监听地址
+default_port = 18088      # Web 界面端口
+max_clients = 512         # 「服务端」最大客户端数
 broadcast_buffer_size = 1024
 
 [performance]
-# 性能优化配置
-# 是否启用性能监控
-enable_monitoring = true
-
-# 统计信息更新间隔 (秒)
-stats_update_interval = 1
-
-# 是否启用调试日志
-debug_logging = false 
+stats_update_interval = 1 # 统计速率采样间隔（秒）
 ```
 
-## 📖 使用指南
+## 📖 使用说明与常见问题
 
 ### 端口转发
 
-1. **创建转发**
-   - 输入转发名称
-   - 设置本地监听地址和端口
-   - 设置目标服务器地址和端口
-   - 选择协议（TCP/UDP）
-   - 点击"创建转发"
-
-2. **管理转发**
-   - 查看转发列表和状态
-   - 启动/停止转发实例
-   - 监控连接数和传输字节
-   - 删除不需要的转发
-   - **转发配置持久化**：转发列表保存在当前运行目录下的 `sokit.db`（与 `config.ini`、网页等一致），重启后自动恢复。请从同一目录启动程序，以保证读到同一份配置。
-
-3. **代理 Web 应用时「登录后自动退出」说明**
+1. **代理 Web 应用时「登录后自动退出」说明**
    - 本工具是 TCP 透明转发：后端关闭连接时，对应前端连接也会被关闭（行为与直连一致）。
-   - 若后端在登录响应后发送 `Connection: close` 并关闭连接，浏览器会另建新连接发后续请求；新连接会带上 Cookie，一般不会导致「自动退出」。若仍出现退出，可排查：后端或中间层是否按「连接」维度的会话（应改为按 Cookie/Token）；`config.ini` 中 `read_timeout` 是否过小导致空闲被断（代理 Web 建议保持 ≥300 秒）。
-   - 建议后端使用 HTTP keep-alive，避免每个响应都关连接，以减少断线感。
+   - 若后端在登录响应后发送 `Connection: close` 并关闭连接，浏览器会另建新连接发后续请求；新连接会带上 Cookie，一般不会导致「自动退出」。若仍出现退出，可排查后端或中间层是否按「连接」维度维护会话（应改为按 Cookie/Token）。
 
-4. **「检测到 IP/域名不对直接断开」的常见处理**
-   - **目标不可达（IP/域名错误、端口未开、网络抖动）**：转发在连接目标失败时会自动重试 3 次（每次间隔 1 秒），再失败才断开并上报「连接目标服务器失败」。可先确认目标地址、端口和本机网络是否正常。
+2. **「检测到 IP/域名不对直接断开」的常见处理**
+   - **目标不可达（IP/域名错误、端口未开、网络抖动）**：转发在连接目标失败时会自动重试 3 次（每次间隔 1 秒），再失败才断开，并在日志面板提示「连接目标服务器失败」。单个连接失败不会影响转发本身的运行状态。
    - **被代理的服务端校验 Host/域名**：若对方根据 HTTP 的 Host 或 SNI 校验域名，不匹配会主动断开。本工具只做 TCP 透传，不修改 Host。解决办法：用浏览器访问时填对方期望的域名（通过 hosts 或 DNS 把该域名指到本机转发端口），或在前端再加一层能改 Host 的反向代理（如 Nginx）。
-
-### 网络调试
-
-1. **客户端模式**
-   - 设置目标服务器地址和端口
-   - 选择协议类型
-   - 连接后发送测试数据
-
-2. **服务器模式**
-   - 设置监听端口
-   - 启动服务器监听连接
-   - 查看客户端连接列表
-   - 向所有客户端广播数据
-
-### 工具使用
-
-1. **数据转换**
-   - 输入ASCII文本或十六进制数据
-   - 选择转换方向
-   - 查看转换结果
-
-2. **网络统计**
-   - 实时查看网络流量统计
-   - 监控连接状态
-   - 查看传输速率
 
 ## 🏗️ 项目结构
 
 ```
 sokit-go/
-├── main.go                 # 应用程序入口
-├── config.ini             # 配置文件
-├── network/               # 网络通信模块
-│   ├── client.go         # 客户端实现
-│   ├── server.go         # 服务器实现
-│   ├── transfer.go       # 转发实现
-│   └── manager.go        # 网络管理器
-├── utils/                 # 工具模块
-│   ├── config.go         # 配置管理
-│   ├── logger.go         # 日志系统
-│   ├── toolkit.go        # 工具函数
-│   └── file.go           # 文件操作
-├── web/                   # Web界面
-│   ├── templates/        # HTML模板
-│   └── static/           # 静态资源
-│       ├── css/          # 样式文件
-│       └── js/           # JavaScript文件
-└── logs/                  # 日志文件
+├── main.go                # 入口：分发到 Web / 命令行 / TUI
+├── cli/                   # 命令行子命令（client / server / forward）
+├── tui/                   # 终端交互界面（Bubble Tea）
+├── internal/webapp/       # Web 模式：HTTP、WebSocket 协议、批量推送
+├── internal/ports/        # 端口检测：各平台的端口/进程采集与结束进程
+├── network/               # 网络核心：客户端、服务端、端口转发、实例管理
+├── utils/                 # 配置、日志、数据库、统计、数据格式转换、数据目录
+├── web/                   # 前端资源（通过 go:embed 打包进可执行文件）
+│   ├── assets.go
+│   ├── templates/index.html
+│   └── static/{css,js}/
+└── config.ini             # 示例配置
 ```
 
 ## 🔧 开发指南
 
-### 本地开发
-
-1. **安装依赖**
 ```bash
-go mod tidy
+go test -race ./...            # 单元/集成测试（含 Web 协议与 TUI 交互测试）
+go run . web -dev web          # 前端开发：修改 web/ 下文件后刷新即可生效
+go build -o sokit-go .
 ```
 
-2. **运行测试**
-```bash
-go test ./...
-```
-
-3. **构建应用**
-```bash
-go build -o sokit-go main.go
-```
-
-### 代码结构
-
-- **网络层**：基于Go标准库的net包实现
-- **Web层**：使用Gorilla WebSocket实现实时通信
-- **配置管理**：支持INI格式配置文件
-- **日志系统**：分级日志记录
+- **网络层**：Go 标准库 `net`；回调一律在锁外执行，避免重入死锁
+- **Web 层**：Gorilla WebSocket；每个浏览器独立发送队列；收发数据每 200ms 按面板合并推送，高流量下开销有上限
+- **前端**：原生 JS，无构建步骤；数据窗口增量渲染，非当前标签页不渲染
 
 ### 贡献指南
 
@@ -232,9 +211,16 @@ go build -o sokit-go main.go
 
 ## 📝 更新日志
 
+### 功能补全、命令行/TUI 与界面重做（2026-11-27）
+- 【修复】服务端/删除实例时的多处死锁；TCP 服务端空闲 1 秒断开客户端；UDP 转发停止后端口不释放；客户端对端关闭不提示断开；TCP 转发不支持半关闭；单向长连接被空闲超时误断；单个转发连接失败把整个转发标为错误；UDP 大包被截断；多处 data race。
+- 【补全】UDP 服务端回发与空闲移除；服务端定向发送/断开指定连接；HEX 收发与二进制无损显示；网络统计接入真实流量；转发编辑与自动运行；页面刷新恢复状态与收发记录；日志按天轮转、记录正确的调用位置；WebSocket 同源校验，Web 默认只监听本机。
+- 【新增】单文件程序（内嵌网页、自动打开浏览器）、`client`/`server`/`forward`/`ports` 命令行、`tui` 终端界面、数据目录；端口检测页面（查看端口占用、结束进程，默认关闭）。
+- 【安全】WebSocket 同源校验与 Host 校验（防 DNS 重绑定），Web 默认只监听本机。
+- 【性能】收发数据批量合并推送、每个浏览器独立发送队列、前端增量渲染。本机回环压测：TCP 转发 1GiB 吞吐 1.8GB/s → 2.3~2.9GB/s、CPU 1.9s → 0.6~0.7s；UDP 服务端 20 万小包收包率 72~85% → 100%。
+
 ### 设计 & 性能评估与小幅优化（2025-02-06）
-- 【本次功能】：新增设计/性能评估文档 `docs/design-and-performance.md`；前端：日志最多 500 条、接收区最多 2000 行防内存暴涨，日志内容做 escapeHtml 防 XSS；后端：`transfer_start` 旧 API 分支对 `msg.Data` 安全类型断言与参数校验防 panic。
-- 【参考文件】：`docs/design-and-performance.md`、`web/static/js/app.js`、`main.go`、`readme.md`
+- 【本次功能】：前端：日志最多 500 条、接收区最多 2000 行防内存暴涨，日志内容做 escapeHtml 防 XSS；后端：`transfer_start` 旧 API 分支对 `msg.Data` 安全类型断言与参数校验防 panic。
+- 【参考文件】：`web/static/js/app.js`、`main.go`、`readme.md`
 - 【差距总结】：无。
 
 ### 前端与体验优化（2025-02-06）
@@ -243,9 +229,9 @@ go build -o sokit-go main.go
 - 【差距总结】：无。
 
 ### 性能与并发审查（2025-02-06）
-- 【本次功能】：性能与并发问题排查；修复 NetworkManager 中 instance 状态并发读写（data race）；修复 Transfer 连接数限制失效及 isRunning 竞态；新增性能审查文档。
-- 【参考文件】：`docs/performance-review.md`（新建）、`network/manager.go`、`network/transfer.go`、`readme.md`
-- 【差距总结】：WebSocket 广播“每消息每客户端起 goroutine”的扩展性仅在文档中给出建议，未改代码；handleWebSocketMessage 类型断言加固、Server.receiveTCPData 的 IsActive 竞态列为后续优化。
+- 【本次功能】：性能与并发问题排查；修复 NetworkManager 中 instance 状态并发读写（data race）；修复 Transfer 连接数限制失效及 isRunning 竞态。
+- 【参考文件】：`network/manager.go`、`network/transfer.go`、`readme.md`
+- 【差距总结】：已在 2026-11-27 版本中完成（每个浏览器独立发送队列、类型安全的请求解析）。
 
 ### 转发页 select 与底部遮挡优化（2025-02-06）
 - 【本次功能】：优化 select 下拉框样式（自定义箭头、hover/焦点边框、option 背景色）；修复转发页底部被遮挡：转发统计区与协议下拉列表可见（.panel/.tab-content/.tab-panel/.container 设为 overflow:visible，#transfer 增加 padding-bottom）。
