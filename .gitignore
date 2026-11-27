@@ -20,3 +20,6 @@ sokit-go
 vendor/
 *.log
 .DS_Store
+
+# 发布产物
+dist/
