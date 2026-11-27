@@ -1267,6 +1267,10 @@
     // ===================== 推送处理与启动 =====================
     function applyState(st) {
         features = Object.assign(features, st.features || {});
+        if (st.data_dir) {
+            $('#data-dir').textContent = st.data_dir;
+            $('#data-dir-wrap').hidden = false;
+        }
         tools.interval = st.stats_interval || 1;
         client.apply(st.client, true);
         server.apply(st.server, true);
@@ -1316,6 +1320,9 @@
             logCount.textContent = '0';
         });
         $('#log-clear').classList.add('local');
+        $('#data-dir-copy').addEventListener('click', () => {
+            copyText($('#data-dir').textContent).then(() => toast('已复制数据目录路径', 'success'));
+        });
     }
 
     function init() {

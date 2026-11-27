@@ -35,6 +35,7 @@ const (
 	tabClient tabID = iota
 	tabServer
 	tabTransfer
+	tabPorts
 )
 
 var (
@@ -116,6 +117,8 @@ type model struct {
 	flash    string
 	flashErr bool
 	flashAt  time.Time
+
+	pt portsState
 }
 
 func newInput(placeholder, value string, width int) textinput.Model {
@@ -127,9 +130,17 @@ func newInput(placeholder, value string, width int) textinput.Model {
 	return ti
 }
 
+// displayVersion 1.2.0 -> v1.2.0
+func displayVersion(v string) string {
+	if v == "" || v == "dev" || v == "test" || strings.HasPrefix(v, "v") {
+		return v
+	}
+	return "v" + v
+}
+
 func newModel(c *core, version string) *model {
 	m := &model{
-		c: c, version: version, eol: 1,
+		c: c, version: displayVersion(version), eol: 1,
 		cProto: "TCP", sProto: "TCP",
 		cHost:     newInput("主机", "127.0.0.1", 18),
 		cPort:     newInput("端口", "9000", 6),
@@ -141,6 +152,7 @@ func newModel(c *core, version string) *model {
 		lastBytes: map[string]int64{},
 		cFocus:    1,
 		sFocus:    1,
+		pt:        newPortsState(),
 	}
 	m.cView = viewport.New(80, 10)
 	m.sView = viewport.New(60, 10)
@@ -214,7 +226,14 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.snapshot()
 		}
 		m.refreshLogs()
+		// 端口页每 5 秒自动刷新
+		if m.tab == tabPorts && m.ticks%50 == 0 && !m.pt.loading {
+			m.pt.loading = true
+			return m, tea.Batch(tick(), loadPorts())
+		}
 		return m, tick()
+	case portsListMsg, portsDetailMsg, portsKillMsg:
+		return m, m.portsUpdate(msg)
 	case resultMsg:
 		if msg.err != nil {
 			m.setFlash(msg.err.Error(), true)
@@ -242,6 +261,9 @@ func (m *model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "f3", "alt+3":
 		m.switchTab(tabTransfer)
 		return m, nil
+	case "f4", "alt+4":
+		m.switchTab(tabPorts)
+		return m, m.portsShow()
 	case "ctrl+x":
 		m.hex = !m.hex
 		m.redraw = true
@@ -276,6 +298,8 @@ func (m *model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.clientKey(msg)
 	case tabServer:
 		return m.serverKey(msg)
+	case tabPorts:
+		return m.portsKey(msg)
 	default:
 		return m.transferKey(msg)
 	}
@@ -668,6 +692,9 @@ func (m *model) transferKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.switchTab(tabClient)
 	case "2":
 		m.switchTab(tabServer)
+	case "4":
+		m.switchTab(tabPorts)
+		return m, m.portsShow()
 	case "q":
 		return m, tea.Quit
 	case "n":
@@ -801,7 +828,17 @@ func (m *model) formKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 // ===================== 渲染 =====================
 
-const connsWidth = 36
+// connsWidth 服务端连接栏宽度：随终端宽度在 36~52 列之间调整，宽屏下能完整显示收发字节
+func (m *model) connsWidth() int {
+	w := m.w / 3
+	if w < 36 {
+		w = 36
+	}
+	if w > 52 {
+		w = 52
+	}
+	return w
+}
 
 func (m *model) logHeight() int {
 	h := m.h - 11
@@ -814,7 +851,7 @@ func (m *model) logHeight() int {
 func (m *model) layout() {
 	inner := m.w - 2
 	m.cView.Width, m.cView.Height = inner, m.logHeight()
-	m.sView.Width, m.sView.Height = m.w-connsWidth-2, m.logHeight()
+	m.sView.Width, m.sView.Height = m.w-m.connsWidth()-2, m.logHeight()
 	m.nView.Width, m.nView.Height = inner, 5
 	m.cSend.Width = inner - 4
 	m.sSend.Width = inner - 4
@@ -955,6 +992,8 @@ func (m *model) View() string {
 		body = m.viewClient()
 	case tabServer:
 		body = m.viewServer()
+	case tabPorts:
+		body = m.viewPorts()
 	default:
 		body = m.viewTransfer()
 	}
@@ -972,7 +1011,7 @@ func statusDot(s network.InstanceStatus) string {
 }
 
 func (m *model) viewHeader() string {
-	tabs := []string{"1 客户端", "2 服务端", "3 转发"}
+	tabs := []string{"1 客户端", "2 服务端", "3 转发", "4 端口"}
 	var parts []string
 	for i, t := range tabs {
 		if tabID(i) == m.tab {
@@ -981,7 +1020,7 @@ func (m *model) viewHeader() string {
 			parts = append(parts, stTab.Render(t))
 		}
 	}
-	left := stAccent.Render(" sokit-go ") + strings.Join(parts, "")
+	left := stAccent.Render(" sokit-go ") + stDim.Render(m.version+" ") + strings.Join(parts, "")
 
 	var right string
 	switch m.tab {
@@ -1034,6 +1073,8 @@ func (m *model) viewFooter() string {
 		help = "Tab 切换焦点 · Enter 连接/发送 · F5 连接/断开 · ↑↓ 历史"
 	case tabServer:
 		help = "Tab 切换焦点 · Enter 启动/发送 · 列表中 ↑↓ 选择、x 断开 · F5 启停"
+	case tabPorts:
+		help = "/ 过滤或输入端口 · ↑↓ 选择 · Enter 详情 · x 结束进程 · X 强制结束 · r 刷新"
 	default:
 		if m.form != nil {
 			help = "Tab/↑↓ 切换 · 空格 切换选项 · Enter 下一项/保存 · Ctrl+S 保存 · Esc 取消"
@@ -1041,7 +1082,10 @@ func (m *model) viewFooter() string {
 			help = "↑↓ 选择 · Enter 启停 · n 新建 · e 编辑 · d 删除 · a 全部启动 · s 全部停止"
 		}
 	}
-	help += " · Ctrl+X HEX · Ctrl+E 换行 · Ctrl+L 清屏 · PgUp/PgDn 滚动 · F1-F3 标签 · Ctrl+C 退出"
+	if m.tab != tabPorts {
+		help += " · Ctrl+X HEX · Ctrl+E 换行 · Ctrl+L 清屏 · PgUp/PgDn 滚动"
+	}
+	help += " · F1-F4 标签 · Ctrl+C 退出"
 	return ansi.Truncate(status, m.w, "…") + "\n" + stDim.Render(ansi.Truncate(help, m.w, "…"))
 }
 
@@ -1093,8 +1137,12 @@ func (m *model) viewServer() string {
 	}
 	items := []string{fmt.Sprintf("全部客户端 (%d)", n)}
 	if m.server != nil {
+		addrW := 0 // 地址按当前最长的对齐，而不是固定 21 列，窄栏也能放下收发字节
 		for _, ci := range m.server.Connections {
-			items = append(items, fmt.Sprintf("#%-3d %-21s ↓%s ↑%s", m.c.num(ci.ID), ci.Address,
+			addrW = max(addrW, len(ci.Address))
+		}
+		for _, ci := range m.server.Connections {
+			items = append(items, fmt.Sprintf("#%-2d %-*s  ↓%s ↑%s", m.c.num(ci.ID), addrW, ci.Address,
 				utils.FormatBytes(ci.RxBytes), utils.FormatBytes(ci.TxBytes)))
 		}
 	}
@@ -1102,7 +1150,7 @@ func (m *model) viewServer() string {
 	for i, it := range items {
 		if i == sel {
 			if m.sFocus == 2 {
-				it = stSel.Render(ansi.Truncate("▸ "+it, connsWidth-2, "…"))
+				it = stSel.Render(ansi.Truncate("▸ "+it, m.connsWidth()-2, "…"))
 			} else {
 				it = stAccent.Render("▸ ") + it
 			}
@@ -1117,8 +1165,8 @@ func (m *model) viewServer() string {
 		target = ci.Address
 	}
 	middle := lipgloss.JoinHorizontal(lipgloss.Top,
-		box("数据", m.sView.View(), m.w-connsWidth, m.logHeight(), false),
-		box("连接", strings.Join(conns, "\n"), connsWidth, m.logHeight(), m.sFocus == 2),
+		box("数据", m.sView.View(), m.w-m.connsWidth(), m.logHeight(), false),
+		box("连接", strings.Join(conns, "\n"), m.connsWidth(), m.logHeight(), m.sFocus == 2),
 	)
 	return lipgloss.JoinVertical(lipgloss.Left,
 		box("服务器", form, m.w, 1, m.sFocus < 2),

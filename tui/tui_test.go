@@ -5,6 +5,8 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +18,16 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	// 子进程模式：占用一个端口供端口检测测试结束
+	if p := os.Getenv("SOKIT_TUI_PORT_CHILD"); p != "" {
+		l, err := net.Listen("tcp", "127.0.0.1:"+p)
+		if err != nil {
+			os.Exit(3)
+		}
+		defer l.Close()
+		time.Sleep(time.Minute)
+		os.Exit(0)
+	}
 	dir, _ := os.MkdirTemp("", "sokit-tui-test")
 	utils.SetDataDir(dir)
 	utils.ConfigureLogger(utils.LoggerOptions{Console: io.Discard})
@@ -25,11 +37,12 @@ func TestMain(m *testing.M) {
 }
 
 type driver struct {
-	t *testing.T
-	m *model
+	t       *testing.T
+	m       *model
+	pending chan tea.Msg
 }
 
-// press 发送按键；动作类命令（返回 resultMsg）同步执行，模拟 Bubble Tea 运行时
+// press 发送按键并执行返回的命令，模拟 Bubble Tea 运行时
 func (d *driver) press(msgs ...tea.KeyMsg) {
 	for _, k := range msgs {
 		_, cmd := d.m.Update(k)
@@ -37,18 +50,48 @@ func (d *driver) press(msgs ...tea.KeyMsg) {
 	}
 }
 
+// run 执行命令：300ms 内完成的直接送回 Update；耗时更长的（如结束进程后等待端口释放）
+// 在后台完成，由 screen() 送回。光标闪烁、tick 等定时消息被忽略。
 func (d *driver) run(cmd tea.Cmd) {
 	if cmd == nil {
 		return
 	}
+	if d.pending == nil {
+		d.pending = make(chan tea.Msg, 64)
+	}
 	done := make(chan tea.Msg, 1)
-	go func() { done <- cmd() }()
+	go func() {
+		msg := cmd()
+		done <- msg
+	}()
 	select {
 	case msg := <-done:
-		if r, ok := msg.(resultMsg); ok {
-			d.m.Update(r)
+		d.deliver(msg)
+	case <-time.After(300 * time.Millisecond):
+		go func() { d.pending <- <-done }()
+	}
+}
+
+func (d *driver) deliver(msg tea.Msg) {
+	switch m := msg.(type) {
+	case tea.BatchMsg:
+		for _, c := range m {
+			d.run(c)
 		}
-	case <-time.After(300 * time.Millisecond): // 光标闪烁等长期命令，忽略
+	case resultMsg, portsListMsg, portsDetailMsg, portsKillMsg:
+		_, cmd := d.m.Update(m)
+		d.run(cmd)
+	}
+}
+
+func (d *driver) drain() {
+	for {
+		select {
+		case msg := <-d.pending:
+			d.deliver(msg)
+		default:
+			return
+		}
 	}
 }
 
@@ -62,6 +105,9 @@ func (d *driver) setInput(clear int, s string) {
 }
 
 func (d *driver) screen() string {
+	if d.pending != nil {
+		d.drain()
+	}
 	d.m.Update(tickMsg(time.Now()))
 	d.m.snapshot()
 	d.m.refreshLogs()
@@ -232,4 +278,48 @@ func TestTUIServerSelectionFollowsConnection(t *testing.T) {
 func isTimeout(err error) bool {
 	ne, ok := err.(net.Error)
 	return ok && ne.Timeout()
+}
+
+func TestTUIPortsTabKill(t *testing.T) {
+	port := freePort(t)
+	exe, _ := os.Executable()
+	child := exec.Command(exe, "-test.run=^$")
+	child.Env = append(os.Environ(), "SOKIT_TUI_PORT_CHILD="+port)
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer child.Process.Kill()
+
+	c, err := newCore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.shutdown()
+	d := &driver{t: t, m: newModel(c, "1.2.0")}
+	d.m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+	d.press(tea.KeyMsg{Type: tea.KeyF4})
+	if s := d.screen(); !strings.Contains(s, "v1.2.0") || !strings.Contains(s, "4 端口") {
+		t.Fatalf("页头应显示版本与端口标签:\n%s", s)
+	}
+	// 等子进程开始监听后刷新列表
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		d.press(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("r")})
+		if strings.Contains(d.screen(), " "+port+" ") || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	d.press(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/")})
+	d.typeText(port)
+	d.press(keyEnter) // 输入端口回车：查看详情
+	s := d.waitScreen("详情 :" + port)
+	if !strings.Contains(s, "PID "+strconv.Itoa(child.Process.Pid)) || !strings.Contains(s, "kill "+strconv.Itoa(child.Process.Pid)) {
+		t.Fatalf("详情应显示子进程 PID 与结束命令:\n%s", s)
+	}
+	d.press(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("x")})
+	d.waitScreen("按 y 确认")
+	d.press(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
+	d.waitScreen("已释放")
+	child.Wait()
 }

@@ -23,7 +23,8 @@ func SetDataDir(dir string) {
 // DataDir 返回数据目录，解析顺序：
 //  1. SetDataDir 指定的目录，或环境变量 SOKIT_DATA_DIR
 //  2. 当前目录（已存在 config.ini 或 sokit.db 时，兼容在仓库目录里直接运行的用法）
-//  3. 用户配置目录下的 sokit-go（如 macOS 的 ~/Library/Application Support/sokit-go）
+//  3. 程序所在目录（已存在 config.ini 或 sokit.db 时，即「便携模式」）
+//  4. 用户配置目录下的 sokit-go（如 macOS 的 ~/Library/Application Support/sokit-go）
 func DataDir() string {
 	dataDirMu.Lock()
 	defer dataDirMu.Unlock()
@@ -39,11 +40,25 @@ func DataDir() string {
 		dir = "."
 	}
 	if dir == "" {
+		if exe, err := os.Executable(); err == nil {
+			if real, err := filepath.EvalSymlinks(exe); err == nil {
+				exe = real
+			}
+			exeDir := filepath.Dir(exe)
+			if fileExists(filepath.Join(exeDir, "config.ini")) || fileExists(filepath.Join(exeDir, "sokit.db")) {
+				dir = exeDir
+			}
+		}
+	}
+	if dir == "" {
 		if base, err := os.UserConfigDir(); err == nil {
 			dir = filepath.Join(base, "sokit-go")
 		} else {
 			dir = "."
 		}
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
 	}
 	_ = os.MkdirAll(dir, 0o755)
 	dataDirResolved = dir

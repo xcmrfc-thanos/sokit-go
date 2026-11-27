@@ -226,7 +226,18 @@ func (a *App) indexHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
-	_ = t.Execute(w, map[string]string{"V": a.assetVer, "Version": a.opts.Version})
+	_ = t.Execute(w, map[string]string{"V": a.assetVer, "Version": DisplayVersion(a.opts.Version)})
+}
+
+// DisplayVersion 把 1.2.0 显示为 v1.2.0；开发构建显示 dev
+func DisplayVersion(v string) string {
+	if v == "" || v == "dev" {
+		return "dev"
+	}
+	if strings.HasPrefix(v, "v") {
+		return v
+	}
+	return "v" + v
 }
 
 // handleWebSocket 处理一个浏览器连接

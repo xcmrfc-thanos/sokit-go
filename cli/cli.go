@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"strings"
 
 	"sokit-go/internal/webapp"
@@ -53,7 +54,7 @@ func Main(args []string, version string) int {
 	case "tui":
 		err = runTUI(rest, version)
 	case "version", "-version", "--version", "-v":
-		fmt.Println("sokit-go", version)
+		fmt.Printf("sokit-go %s (%s/%s, %s)\n", webapp.DisplayVersion(version), runtime.GOOS, runtime.GOARCH, runtime.Version())
 		return 0
 	case "help", "-h", "-help", "--help":
 		fmt.Print(usage)

@@ -26,6 +26,7 @@
         <div class="brand">
             <img src="/static/favicon.svg?v={{.V}}" alt="" width="28" height="28">
             <h1>Sokit <small>TCP/UDP 网络调试工具</small></h1>
+            <span class="ver" title="版本">{{.Version}}</span>
         </div>
         <div class="header-actions">
             <span id="ws-status" class="pill pill-off" role="status" aria-live="polite">未连接后端</span>
@@ -278,6 +279,13 @@
         </summary>
         <div id="log-list" class="log-list" role="log" aria-live="polite"></div>
     </details>
+
+    <footer class="app-footer">
+        <span>sokit-go {{.Version}}</span>
+        <span id="data-dir-wrap" hidden>数据目录 <code id="data-dir"></code>
+            <button type="button" id="data-dir-copy" class="btn btn-ghost btn-sm local">复制路径</button></span>
+        <span class="muted">配置功能开关：编辑数据目录中的 config.ini 后重启</span>
+    </footer>
 </div>
 
 <datalist id="local-ips">

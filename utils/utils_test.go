@@ -2,6 +2,7 @@ package utils
 
 import (
 	"bytes"
+	"database/sql"
 	"os"
 	"path/filepath"
 	"strings"
@@ -126,4 +127,37 @@ func TestDefaultConfigMatchesRepo(t *testing.T) {
 	if c.Server.DefaultPort != 18088 || c.Server.ListenHost != "127.0.0.1" || c.Features.PortsEnabled || !c.Features.ServerEnabled {
 		t.Fatalf("默认配置解析不符: %+v %+v", c.Server, c.Features)
 	}
+}
+
+// 1.1.0 创建的 sokit.db（无 auto_start 列）应能直接打开并自动升级
+func TestDatabaseUpgradeFrom110(t *testing.T) {
+	path := filepath.Join(testDataDir, "sokit.db")
+	old, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = old.Exec(`CREATE TABLE transfer_records (id integer PRIMARY KEY AUTOINCREMENT, name varchar(255) NOT NULL,
+		local_host varchar(255) NOT NULL, local_port varchar(10) NOT NULL, target_host varchar(255) NOT NULL,
+		target_port varchar(10) NOT NULL, protocol varchar(10) NOT NULL, created_at datetime, updated_at datetime);
+		INSERT INTO transfer_records (name, local_host, local_port, target_host, target_port, protocol, created_at, updated_at)
+		VALUES ('旧转发', '0.0.0.0', '8080', '10.0.0.5', '80', 'TCP', datetime('now'), datetime('now'));`)
+	old.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	db := GetDatabase()
+	recs, err := db.GetTransferRecords()
+	if err != nil || len(recs) != 1 || recs[0].Name != "旧转发" || recs[0].AutoStart {
+		t.Fatalf("旧数据读取不符: %+v %v", recs, err)
+	}
+	r := &TransferRecord{Name: "新", LocalHost: "127.0.0.1", LocalPort: "1", TargetHost: "h", TargetPort: "2", Protocol: "UDP", AutoStart: true}
+	if err := db.SaveTransferRecord(r); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.GetTransferRecordByID(r.ID)
+	if err != nil || !got.AutoStart {
+		t.Fatalf("新列 auto_start 未生效: %+v %v", got, err)
+	}
+	db.Close()
 }
